@@ -14,6 +14,7 @@ use tracing::{Instrument, field::Empty};
 use crate::{
     key::{TensorZeroApiKey, TensorZeroAuthError},
     postgres::{AuthResult, KeyInfo},
+    static_key::StaticServiceKey,
 };
 
 /// Builds an error response body in either TensorZero or OpenAI format.
@@ -70,6 +71,8 @@ pub struct TensorzeroAuthMiddlewareStateInner {
     pub error_json: bool,
     /// Optional base path prefix for all routes (e.g., "/custom/prefix")
     pub base_path: Option<String>,
+    /// RouterBase: when set, the only key accepted; Postgres is never read.
+    pub static_key: Option<StaticServiceKey>,
 }
 
 #[axum::debug_middleware]
@@ -126,6 +129,16 @@ pub async fn tensorzero_auth_middleware(
         // Record the public ID immediately, in case we fail to look up the key in the database/cache
         let span = tracing::Span::current();
         span.record("key.public_id", parsed_key.get_public_id());
+
+        if let Some(static_key) = &state.static_key {
+            return match static_key.check(&parsed_key) {
+                Some(key_info) => Ok((parsed_key, key_info)),
+                None => Err(TensorZeroAuthError::Middleware {
+                    message: "Provided API key is not the gateway's service key".to_string(),
+                    key_info: None,
+                }),
+            };
+        }
 
         let Some(pool) = &state.pool else {
             return Err(TensorZeroAuthError::Middleware {

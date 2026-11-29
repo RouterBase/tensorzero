@@ -48,6 +48,11 @@ pub struct AuthConfig {
     pub enabled: bool,
     #[serde(default)]
     pub cache: Option<GatewayAuthCacheConfig>,
+    /// RouterBase: name of an environment variable holding the one API key
+    /// the gateway accepts. When set, auth compares against it and never
+    /// reads Postgres.
+    #[serde(default)]
+    pub static_key_env: Option<String>,
 }
 
 fn default_tensorzero_inference_latency_overhead_seconds_buckets() -> Vec<f64> {
