@@ -6,6 +6,7 @@ pub mod aws_common;
 pub mod aws_sagemaker;
 pub mod azure;
 pub mod chat_completions;
+pub mod dashscope;
 pub mod deepseek;
 #[cfg(any(test, feature = "e2e_tests"))]
 pub mod dummy;
