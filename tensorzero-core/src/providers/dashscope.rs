@@ -11,12 +11,13 @@
 //!   terminal. Success carries `output.video_url` and `usage.{duration,
 //!   input_video_duration, output_video_duration}` (seconds, floats).
 //!
-//! `{base}` is the workspace-specific host the model is served from,
-//! `https://{WorkspaceId}.{region}.maas.aliyuncs.com`, read from
-//! `DASHSCOPE_WORKSPACE_API_BASE`. The model, the host and the key
-//! (`DASHSCOPE_API_KEY`) must all belong to the same region, so each region's
-//! gateway carries its own pair. There is no default host: an unset base fails
-//! the call with a configuration error rather than guessing a region.
+//! `{base}` is the variant's `api_base`, the region's DashScope host
+//! (`https://dashscope.aliyuncs.com` in Beijing, `https://dashscope-intl.aliyuncs.com`
+//! in Singapore), rendered per region like Ark's. `DASHSCOPE_WORKSPACE_API_BASE`
+//! overrides it with a workspace-specific host
+//! (`https://{WorkspaceId}.{region}.maas.aliyuncs.com`) when one is set. The
+//! model, the host and the key (`DASHSCOPE_API_KEY`) must all belong to the
+//! same region. With neither, the call fails with a configuration error.
 //!
 //! The task is polled in the background (the protocol has no upstream callback)
 //! and reported to RouterBase's media callback. The success callback carries
@@ -98,6 +99,10 @@ pub struct DashscopeMediaProxyConfig {
     /// The upstream model id, sent as the body `model` (e.g. `happywan`,
     /// `happywan-prime`). The create and task routes are fixed.
     pub path: Arc<str>,
+    /// The region's DashScope host. `DASHSCOPE_WORKSPACE_API_BASE` wins when
+    /// set.
+    #[serde(default)]
+    pub api_base: Option<String>,
     /// Return the task id as soon as the upstream accepts the task and poll in
     /// the background. Without it the inference call blocks until the video is
     /// done (minutes).
@@ -136,7 +141,7 @@ impl DashscopeProvider {
         let callback_url =
             callback_url.ok_or_else(|| invalid("media proxy requires a callback_url"))?;
         let api_key = get_api_key(dynamic_api_keys)?;
-        let base = api_base()?;
+        let base = api_base(proxy.api_base.as_deref())?;
         let body = build_body(proxy.request_shape, &proxy.path, input)?;
         let raw_request = serde_json::to_string(&body).unwrap_or_default();
 
@@ -224,14 +229,21 @@ fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, 
         })
 }
 
-fn api_base() -> Result<String, Error> {
-    DASHSCOPE_WORKSPACE_API_BASE.clone().ok_or_else(|| {
+fn api_base(configured: Option<&str>) -> Result<String, Error> {
+    resolve_base(DASHSCOPE_WORKSPACE_API_BASE.as_deref(), configured).ok_or_else(|| {
         Error::new(ErrorDetails::InvalidBaseUrl {
             message: format!(
-                "{API_BASE_ENV} is not configured (the workspace host, https://{{WorkspaceId}}.{{region}}.maas.aliyuncs.com)"
+                "no DashScope host: the variant has no `api_base` and {API_BASE_ENV} is not set"
             ),
         })
     })
+}
+
+/// The env override when set, else the variant's host; trailing `/` trimmed.
+fn resolve_base(env: Option<&str>, configured: Option<&str>) -> Option<String> {
+    env.or(configured)
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn create_url(base: &str) -> Result<Url, Error> {
@@ -1039,6 +1051,26 @@ mod tests {
     }
 
     #[test]
+    fn the_env_host_overrides_the_rendered_one() {
+        assert_eq!(
+            resolve_base(None, Some("https://dashscope.aliyuncs.com/")).as_deref(),
+            Some("https://dashscope.aliyuncs.com"),
+            "the rendered region host is used when no override is set"
+        );
+        assert_eq!(
+            resolve_base(
+                Some("https://ws-1.cn-beijing.maas.aliyuncs.com"),
+                Some("https://dashscope.aliyuncs.com")
+            )
+            .as_deref(),
+            Some("https://ws-1.cn-beijing.maas.aliyuncs.com"),
+            "a workspace host in the env wins"
+        );
+        assert_eq!(resolve_base(None, Some("  ")), None, "blank is no host");
+        assert_eq!(resolve_base(None, None), None);
+    }
+
+    #[test]
     fn request_shapes_parse_from_the_rendered_config() {
         for (name, shape) in [
             (
@@ -1056,12 +1088,17 @@ mod tests {
         ] {
             let proxy: DashscopeMediaProxyConfig = serde_json::from_value(json!({
                 "path": "happywan",
+                "api_base": "https://dashscope.aliyuncs.com",
                 "async_submission": true,
                 "request_shape": name,
             }))
             .unwrap();
             assert_eq!(proxy.request_shape, shape, "{name} must deserialize");
             assert!(proxy.async_submission);
+            assert_eq!(
+                proxy.api_base.as_deref(),
+                Some("https://dashscope.aliyuncs.com")
+            );
         }
     }
 }
