@@ -1,4 +1,3 @@
-pub mod amux;
 pub mod anthropic;
 pub mod ark;
 pub mod aws_bedrock;
@@ -24,6 +23,7 @@ pub mod mistral;
 pub mod novita;
 pub mod openai;
 pub mod openrouter;
+pub mod routerone;
 pub mod sglang;
 #[cfg(test)]
 pub mod test_helpers;

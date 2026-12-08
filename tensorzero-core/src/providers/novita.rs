@@ -33,7 +33,7 @@ const ASYNC_TASK_TIMEOUT: Duration = Duration::from_secs(3600);
 lazy_static! {
     // Empty counts as unset: docker-compose passes `${NOVITA_API_BASE:-}`, and
     // an empty base yields "relative URL without a base" on every media call
-    // (Amux / MiniMax already filter the same way).
+    // (Routerone / MiniMax already filter the same way).
     static ref NOVITA_API_BASE: String = std::env::var("NOVITA_API_BASE")
         .ok()
         .filter(|s| !s.is_empty())

@@ -36,12 +36,12 @@ use crate::inference::types::{
 };
 use crate::minijinja_util::TemplateConfig;
 use crate::model::ModelTable;
-use crate::providers::amux::{AmuxMediaProxyConfig, AmuxProvider};
 use crate::providers::ark::{ArkMediaProxyConfig, ArkProvider};
 use crate::providers::dashscope::{DashscopeMediaProxyConfig, DashscopeProvider};
 use crate::providers::hyper3d::{Hyper3dMediaProxyConfig, Hyper3dProvider};
 use crate::providers::minimax::{MinimaxMediaProxyConfig, MinimaxProvider};
 use crate::providers::novita::{NovitaMediaProxyConfig, NovitaProvider};
+use crate::providers::routerone::{RouteroneMediaProxyConfig, RouteroneProvider};
 use crate::providers::tripo::{TripoMediaProxyConfig, TripoProvider};
 use crate::relay::TensorzeroRelay;
 
@@ -76,7 +76,7 @@ pub struct MediaConfig {
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum MediaProxyConfig {
     Novita(NovitaMediaProxyConfig),
-    Amux(AmuxMediaProxyConfig),
+    Routerone(RouteroneMediaProxyConfig),
     Minimax(MinimaxMediaProxyConfig),
     Tripo(TripoMediaProxyConfig),
     Hyper3d(Hyper3dMediaProxyConfig),
@@ -130,8 +130,8 @@ impl Variant for MediaConfig {
                     )
                     .await?
                 }
-                MediaProxyConfig::Amux(proxy) => {
-                    AmuxProvider::infer_media_proxy(
+                MediaProxyConfig::Routerone(proxy) => {
+                    RouteroneProvider::infer_media_proxy(
                         proxy,
                         inference_params.media_generation.callback_url.as_deref(),
                         &media_input,
@@ -257,7 +257,7 @@ impl Variant for MediaConfig {
         if let Some(proxy) = &self.proxy {
             let path = match proxy {
                 MediaProxyConfig::Novita(proxy) => &proxy.path,
-                MediaProxyConfig::Amux(proxy) => &proxy.path,
+                MediaProxyConfig::Routerone(proxy) => &proxy.path,
                 MediaProxyConfig::Minimax(proxy) => &proxy.path,
                 MediaProxyConfig::Tripo(proxy) => &proxy.path,
                 MediaProxyConfig::Hyper3d(proxy) => &proxy.path,
