@@ -76,6 +76,9 @@ pub struct MediaConfig {
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum MediaProxyConfig {
     Novita(NovitaMediaProxyConfig),
+    /// Seedance on routerone.ai (formerly amux.ai). `provider = "amux"` still
+    /// parses, so a config rendered before the rename keeps loading.
+    #[serde(alias = "amux")]
     Routerone(RouteroneMediaProxyConfig),
     Minimax(MinimaxMediaProxyConfig),
     Tripo(TripoMediaProxyConfig),

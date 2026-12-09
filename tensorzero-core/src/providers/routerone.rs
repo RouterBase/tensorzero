@@ -24,10 +24,10 @@ const ASYNC_TASK_TIMEOUT: Duration = Duration::from_secs(3600);
 
 lazy_static! {
     // `unwrap_or_else` only fires on `Err`; an env var set to an empty string
-    // (e.g. docker-compose's `AMUX_API_BASE: ${AMUX_API_BASE:-}` when unset)
+    // (e.g. docker-compose's `ROUTERONE_API_BASE: ${ROUTERONE_API_BASE:-}` when unset)
     // comes back as `Ok("")` and would otherwise become an empty base URL.
     // Filter empties so the public default still wins.
-    static ref AMUX_API_BASE: String = std::env::var("AMUX_API_BASE")
+    static ref ROUTERONE_API_BASE: String = std::env::var("ROUTERONE_API_BASE")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://gateway.routerone.ai".to_string());
@@ -91,7 +91,7 @@ impl RouteroneProvider {
         })?;
         let api_key = get_api_key(dynamic_api_keys)?;
         let body = build_body(&proxy.request_shape, &proxy.path, input)?;
-        let url = format!("{}/api/v3/contents/generations/tasks", *AMUX_API_BASE)
+        let url = format!("{}/api/v3/contents/generations/tasks", *ROUTERONE_API_BASE)
             .parse::<Url>()
             .map_err(|e| {
                 Error::new(ErrorDetails::InvalidBaseUrl {
@@ -171,16 +171,16 @@ impl RouteroneProvider {
 }
 
 fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, Error> {
-    if let Some(key) = dynamic_api_keys.get("AMUX_API_KEY") {
+    if let Some(key) = dynamic_api_keys.get("ROUTERONE_API_KEY") {
         return Ok(SecretString::from(key.expose_secret().to_string()));
     }
 
-    std::env::var("AMUX_API_KEY")
+    std::env::var("ROUTERONE_API_KEY")
         .map(SecretString::from)
         .map_err(|_| {
             Error::new(ErrorDetails::ApiKeyMissing {
                 provider_name: PROVIDER_NAME.to_string(),
-                message: "AMUX_API_KEY is not configured".to_string(),
+                message: "ROUTERONE_API_KEY is not configured".to_string(),
             })
         })
 }
@@ -414,7 +414,7 @@ enum PollOutcome {
     Pending,
 }
 
-/// Classify an Routerone poll response into a terminal/pending state.
+/// Classify a Routerone poll response into a terminal/pending state.
 ///
 /// The v3 poll endpoint returns the task at the root:
 /// `{ id, model, status, content: { video_url }, usage, error }`. `status` is
@@ -437,7 +437,7 @@ fn classify_poll(body: &Value) -> PollOutcome {
     }
 }
 
-/// Pull a human-readable failure reason out of an Routerone poll response.
+/// Pull a human-readable failure reason out of a Routerone poll response.
 ///
 /// The live envelope is `{ code, message, data: { error, status, url } }`, and
 /// `data.error` is `null` while the task runs. Observed failures do NOT always
@@ -483,7 +483,7 @@ async fn poll_async_result(
 ) -> Result<Value, Error> {
     let url = format!(
         "{}/api/v3/contents/generations/tasks/{task_id}",
-        *AMUX_API_BASE
+        *ROUTERONE_API_BASE
     );
     let deadline = Instant::now() + ASYNC_TASK_TIMEOUT;
     let poll_interval = Duration::from_secs(4);
@@ -1192,6 +1192,21 @@ mod tests {
 #[cfg(test)]
 mod routerone_provider_name_tests {
     use super::*;
+
+    #[test]
+    fn the_pre_rename_provider_name_still_parses() {
+        let cfg: crate::variant::media::MediaProxyConfig = serde_json::from_value(json!({
+            "provider": "amux",
+            "path": "bytedance/seedance-2.0",
+            "async_submission": true,
+            "request_shape": "seedance2_text_to_video",
+        }))
+        .expect("`provider = \"amux\"` must keep loading");
+        assert!(
+            matches!(cfg, crate::variant::media::MediaProxyConfig::Routerone(_)),
+            "the legacy name maps to the routerone provider"
+        );
+    }
 
     #[test]
     fn proxy_config_parses_from_the_routerone_toml_name() {
