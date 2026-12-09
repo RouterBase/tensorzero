@@ -1,4 +1,3 @@
-pub mod amux;
 pub mod anthropic;
 pub mod ark;
 pub mod aws_bedrock;
@@ -6,6 +5,7 @@ pub mod aws_common;
 pub mod aws_sagemaker;
 pub mod azure;
 pub mod chat_completions;
+pub mod dashscope;
 pub mod deepseek;
 #[cfg(any(test, feature = "e2e_tests"))]
 pub mod dummy;
@@ -23,6 +23,7 @@ pub mod mistral;
 pub mod novita;
 pub mod openai;
 pub mod openrouter;
+pub mod routerone;
 pub mod sglang;
 #[cfg(test)]
 pub mod test_helpers;

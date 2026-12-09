@@ -18,7 +18,7 @@ const PROVIDER_TYPE: &str = "minimax";
 /// fetch). Bounds a single network round-trip, not the whole generation.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Total wall-clock budget for one async video generation to reach a terminal
-/// state. Mirrors the Novita/Amux 1h ceiling; the RouterBase worker does not
+/// state. Mirrors the Novita/Routerone 1h ceiling; the RouterBase worker does not
 /// retry (`MAX_ATTEMPTS = 1`), so this is the only budget.
 const ASYNC_TASK_TIMEOUT: Duration = Duration::from_secs(3600);
 

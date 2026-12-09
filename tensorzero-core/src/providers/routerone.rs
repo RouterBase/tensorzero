@@ -12,9 +12,9 @@ use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{Error, ErrorDetails};
 use crate::http::TensorzeroHttpClient;
 
-const PROVIDER_NAME: &str = "Amux";
-const PROVIDER_TYPE: &str = "amux";
-/// Per-HTTP-request timeout for individual calls to Amux (submit, one poll
+const PROVIDER_NAME: &str = "Routerone";
+const PROVIDER_TYPE: &str = "routerone";
+/// Per-HTTP-request timeout for individual calls to Routerone (submit, one poll
 /// fetch). Bounds a single network round-trip, not the whole generation.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Total wall-clock budget for one async video generation to reach a terminal
@@ -24,36 +24,36 @@ const ASYNC_TASK_TIMEOUT: Duration = Duration::from_secs(3600);
 
 lazy_static! {
     // `unwrap_or_else` only fires on `Err`; an env var set to an empty string
-    // (e.g. docker-compose's `AMUX_API_BASE: ${AMUX_API_BASE:-}` when unset)
+    // (e.g. docker-compose's `ROUTERONE_API_BASE: ${ROUTERONE_API_BASE:-}` when unset)
     // comes back as `Ok("")` and would otherwise become an empty base URL.
     // Filter empties so the public default still wins.
-    static ref AMUX_API_BASE: String = std::env::var("AMUX_API_BASE")
+    static ref ROUTERONE_API_BASE: String = std::env::var("ROUTERONE_API_BASE")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://gateway.amux.ai".to_string());
+        .unwrap_or_else(|| "https://gateway.routerone.ai".to_string());
 }
 
-pub struct AmuxProvider;
+pub struct RouteroneProvider;
 
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[cfg_attr(feature = "ts-bindings", ts(export))]
-pub struct AmuxMediaProxyConfig {
-    /// For Amux this carries the upstream model id (e.g.
+pub struct RouteroneMediaProxyConfig {
+    /// For Routerone this carries the upstream model id (e.g.
     /// `bytedance/seedance-2.0`), which is sent in the request body as
     /// `model` — the v3 tasks endpoint is fixed, unlike Novita's per-model
     /// URL path.
     pub path: Arc<str>,
     #[serde(default)]
     pub async_submission: bool,
-    pub request_shape: AmuxRequestShape,
+    pub request_shape: RouteroneRequestShape,
 }
 
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[cfg_attr(feature = "ts-bindings", ts(export))]
 #[serde(rename_all = "snake_case")]
-pub enum AmuxRequestShape {
+pub enum RouteroneRequestShape {
     /// Seedance text-to-video, via the v3 tasks endpoint
     /// `POST /api/v3/contents/generations/tasks`: model, a `content` array
     /// carrying the prompt, and top-level `duration`/`resolution`/`ratio`/
@@ -76,9 +76,9 @@ pub enum AmuxRequestShape {
     Seedance2ReferenceToVideo,
 }
 
-impl AmuxProvider {
+impl RouteroneProvider {
     pub async fn infer_media_proxy(
-        proxy: &AmuxMediaProxyConfig,
+        proxy: &RouteroneMediaProxyConfig,
         callback_url: Option<&str>,
         input: &Value,
         http_client: &TensorzeroHttpClient,
@@ -91,11 +91,11 @@ impl AmuxProvider {
         })?;
         let api_key = get_api_key(dynamic_api_keys)?;
         let body = build_body(&proxy.request_shape, &proxy.path, input)?;
-        let url = format!("{}/api/v3/contents/generations/tasks", *AMUX_API_BASE)
+        let url = format!("{}/api/v3/contents/generations/tasks", *ROUTERONE_API_BASE)
             .parse::<Url>()
             .map_err(|e| {
                 Error::new(ErrorDetails::InvalidBaseUrl {
-                    message: format!("Failed to construct Amux URL: {e}"),
+                    message: format!("Failed to construct Routerone URL: {e}"),
                 })
             })?;
 
@@ -108,7 +108,7 @@ impl AmuxProvider {
             .await
             .map_err(|e| {
                 Error::new(ErrorDetails::InferenceClient {
-                    message: format!("Amux request failed: {e}"),
+                    message: format!("Routerone request failed: {e}"),
                     status_code: e.status(),
                     provider_type: PROVIDER_TYPE.to_string(),
                     raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
@@ -120,7 +120,7 @@ impl AmuxProvider {
         let raw = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(Error::new(ErrorDetails::InferenceServer {
-                message: format!("Amux returned {status}: {raw}"),
+                message: format!("Routerone returned {status}: {raw}"),
                 provider_type: PROVIDER_TYPE.to_string(),
                 raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
                 raw_response: Some(raw),
@@ -129,7 +129,7 @@ impl AmuxProvider {
 
         let raw_json: Value = serde_json::from_str(&raw).map_err(|e| {
             Error::new(ErrorDetails::InferenceServer {
-                message: format!("Failed to parse Amux response: {e}"),
+                message: format!("Failed to parse Routerone response: {e}"),
                 provider_type: PROVIDER_TYPE.to_string(),
                 raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
                 raw_response: Some(raw.clone()),
@@ -144,7 +144,7 @@ impl AmuxProvider {
             .and_then(Value::as_str)
             .ok_or_else(|| {
                 Error::new(ErrorDetails::InferenceServer {
-                    message: "Amux submit response missing task_id/id".to_string(),
+                    message: "Routerone submit response missing task_id/id".to_string(),
                     provider_type: PROVIDER_TYPE.to_string(),
                     raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
                     raw_response: Some(raw.clone()),
@@ -157,7 +157,7 @@ impl AmuxProvider {
         let urls = parse_urls(&result_body);
         if urls.is_empty() {
             return Err(Error::new(ErrorDetails::InferenceServer {
-                message: "Amux completed but returned no video URL".to_string(),
+                message: "Routerone completed but returned no video URL".to_string(),
                 provider_type: PROVIDER_TYPE.to_string(),
                 raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
                 raw_response: Some(result_body.to_string()),
@@ -171,25 +171,25 @@ impl AmuxProvider {
 }
 
 fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, Error> {
-    if let Some(key) = dynamic_api_keys.get("AMUX_API_KEY") {
+    if let Some(key) = dynamic_api_keys.get("ROUTERONE_API_KEY") {
         return Ok(SecretString::from(key.expose_secret().to_string()));
     }
 
-    std::env::var("AMUX_API_KEY")
+    std::env::var("ROUTERONE_API_KEY")
         .map(SecretString::from)
         .map_err(|_| {
             Error::new(ErrorDetails::ApiKeyMissing {
                 provider_name: PROVIDER_NAME.to_string(),
-                message: "AMUX_API_KEY is not configured".to_string(),
+                message: "ROUTERONE_API_KEY is not configured".to_string(),
             })
         })
 }
 
-/// Build the `POST /api/v3/contents/generations/tasks` body (Amux's
+/// Build the `POST /api/v3/contents/generations/tasks` body (Routerone's
 /// ByteDance/Ark-native async video endpoint). `model` is the upstream id
 /// carried in `proxy.path` (e.g. `bytedance/seedance-2.0`).
 ///
-/// Shape (per the Amux OpenAPI): `prompt` and any input material live in one
+/// Shape (per the Routerone OpenAPI): `prompt` and any input material live in one
 /// `content` array — a `{type:"text", text}` item, plus, for image-to-video,
 /// a `{type:"image_url", image_url:{url}, role:"first_frame"}` item. `resolution`,
 /// `duration` (an INTEGER count of seconds, not the old string `seconds`),
@@ -200,14 +200,14 @@ fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, 
 /// media "Text (optional)" is all Ark asks for, so an empty prompt sends no
 /// text item. Reference-to-video also forwards `omni_reference_task_type`
 /// (Seedance 2.5: `auto` / `reference` / `edit` / `extend`).
-fn build_body(shape: &AmuxRequestShape, model: &str, input: &Value) -> Result<Value, Error> {
+fn build_body(shape: &RouteroneRequestShape, model: &str, input: &Value) -> Result<Value, Error> {
     let prompt = input
         .get("prompt")
         .and_then(Value::as_str)
         .filter(|prompt| !prompt.trim().is_empty());
-    if prompt.is_none() && matches!(shape, AmuxRequestShape::Seedance2TextToVideo) {
+    if prompt.is_none() && matches!(shape, RouteroneRequestShape::Seedance2TextToVideo) {
         return Err(Error::new(ErrorDetails::InvalidRequest {
-            message: "Amux text-to-video requires a prompt".to_string(),
+            message: "Routerone text-to-video requires a prompt".to_string(),
         }));
     }
 
@@ -220,7 +220,7 @@ fn build_body(shape: &AmuxRequestShape, model: &str, input: &Value) -> Result<Va
         .map(|prompt| json!({ "type": "text", "text": prompt }))
         .into_iter()
         .collect();
-    if matches!(shape, AmuxRequestShape::Seedance2ImageToVideo) {
+    if matches!(shape, RouteroneRequestShape::Seedance2ImageToVideo) {
         let first_frame = input
             .get("image")
             .and_then(Value::as_str)
@@ -233,7 +233,8 @@ fn build_body(shape: &AmuxRequestShape, model: &str, input: &Value) -> Result<Va
             })
             .ok_or_else(|| {
                 Error::new(ErrorDetails::InvalidRequest {
-                    message: "Amux image-to-video requires a first-frame image URL".to_string(),
+                    message: "Routerone image-to-video requires a first-frame image URL"
+                        .to_string(),
                 })
             })?;
         content.push(serde_json::json!({
@@ -255,11 +256,11 @@ fn build_body(shape: &AmuxRequestShape, model: &str, input: &Value) -> Result<Va
             }));
         }
     }
-    if matches!(shape, AmuxRequestShape::Seedance2ReferenceToVideo) {
+    if matches!(shape, RouteroneRequestShape::Seedance2ReferenceToVideo) {
         let references = reference_items(input);
         if references.is_empty() {
             return Err(Error::new(ErrorDetails::InvalidRequest {
-                message: "Amux reference-to-video requires at least one reference image, video or audio URL"
+                message: "Routerone reference-to-video requires at least one reference image, video or audio URL"
                     .to_string(),
             }));
         }
@@ -413,7 +414,7 @@ enum PollOutcome {
     Pending,
 }
 
-/// Classify an Amux poll response into a terminal/pending state.
+/// Classify a Routerone poll response into a terminal/pending state.
 ///
 /// The v3 poll endpoint returns the task at the root:
 /// `{ id, model, status, content: { video_url }, usage, error }`. `status` is
@@ -436,16 +437,16 @@ fn classify_poll(body: &Value) -> PollOutcome {
     }
 }
 
-/// Pull a human-readable failure reason out of an Amux poll response.
+/// Pull a human-readable failure reason out of a Routerone poll response.
 ///
 /// The live envelope is `{ code, message, data: { error, status, url } }`, and
 /// `data.error` is `null` while the task runs. Observed failures do NOT always
 /// nest the reason under `data.error.message` (the shape the first cut assumed):
-/// amux may hand back a bare string in `data.error`, an object with `reason`/
+/// routerone may hand back a bare string in `data.error`, an object with `reason`/
 /// `code`, or carry the text in the envelope `message`. Reading only
 /// `data.error.message` collapsed every one of those to "(no reason given)",
 /// which is exactly what users saw. Probe each known location in turn so the
-/// real reason survives, and only fall back when amux genuinely says nothing.
+/// real reason survives, and only fall back when routerone genuinely says nothing.
 fn extract_failure_reason(body: &Value, task: &Value) -> String {
     let non_empty = |v: &Value| {
         v.as_str()
@@ -482,7 +483,7 @@ async fn poll_async_result(
 ) -> Result<Value, Error> {
     let url = format!(
         "{}/api/v3/contents/generations/tasks/{task_id}",
-        *AMUX_API_BASE
+        *ROUTERONE_API_BASE
     );
     let deadline = Instant::now() + ASYNC_TASK_TIMEOUT;
     let poll_interval = Duration::from_secs(4);
@@ -491,7 +492,7 @@ async fn poll_async_result(
         if Instant::now() >= deadline {
             return Err(Error::new(ErrorDetails::InferenceServer {
                 message: format!(
-                    "Amux async task {task_id} did not complete within {}s",
+                    "Routerone async task {task_id} did not complete within {}s",
                     ASYNC_TASK_TIMEOUT.as_secs()
                 ),
                 provider_type: PROVIDER_TYPE.to_string(),
@@ -508,7 +509,7 @@ async fn poll_async_result(
             .await
             .map_err(|e| {
                 Error::new(ErrorDetails::InferenceClient {
-                    message: format!("Amux poll request failed: {e}"),
+                    message: format!("Routerone poll request failed: {e}"),
                     status_code: e.status(),
                     provider_type: PROVIDER_TYPE.to_string(),
                     raw_request: None,
@@ -519,7 +520,7 @@ async fn poll_async_result(
         let status = response.status();
         let body: Value = response.json().await.map_err(|e| {
             Error::new(ErrorDetails::InferenceServer {
-                message: format!("Amux poll response parse failed: {e}"),
+                message: format!("Routerone poll response parse failed: {e}"),
                 provider_type: PROVIDER_TYPE.to_string(),
                 raw_request: None,
                 raw_response: None,
@@ -528,7 +529,7 @@ async fn poll_async_result(
 
         if !status.is_success() {
             return Err(Error::new(ErrorDetails::InferenceServer {
-                message: format!("Amux poll returned {status} for task {task_id}"),
+                message: format!("Routerone poll returned {status} for task {task_id}"),
                 provider_type: PROVIDER_TYPE.to_string(),
                 raw_request: None,
                 raw_response: Some(body.to_string()),
@@ -539,7 +540,7 @@ async fn poll_async_result(
             PollOutcome::Done => return Ok(body),
             PollOutcome::Failed(reason) => {
                 return Err(Error::new(ErrorDetails::InferenceServer {
-                    message: format!("Amux generation failed: {reason}"),
+                    message: format!("Routerone generation failed: {reason}"),
                     provider_type: PROVIDER_TYPE.to_string(),
                     raw_request: None,
                     raw_response: Some(body.to_string()),
@@ -628,13 +629,13 @@ mod tests {
 
     #[test]
     fn classify_poll_detects_nested_succeeded() {
-        // The real Amux universal poll shape nests status under `data` and
+        // The real Routerone universal poll shape nests status under `data` and
         // reports success as "succeeded" — the bug this fixes: the old code
         // read root `status` and only matched "completed", so it never
         // terminated and timed out after the full async budget.
         let body = json!({
             "code": "success",
-            "data": { "status": "succeeded", "url": "https://cdn.amux.ai/x.mp4" }
+            "data": { "status": "succeeded", "url": "https://cdn.routerone.ai/x.mp4" }
         });
         assert!(
             matches!(classify_poll(&body), PollOutcome::Done),
@@ -659,7 +660,7 @@ mod tests {
 
     #[test]
     fn classify_poll_reads_bare_string_error() {
-        // Amux hands failure reasons back as a bare string in `data.error`
+        // Routerone hands failure reasons back as a bare string in `data.error`
         // (not an object), which the message-only probe missed -> "(no reason
         // given)". The reason string must survive.
         let body = json!({
@@ -696,7 +697,7 @@ mod tests {
 
     #[test]
     fn classify_poll_failed_without_any_reason_falls_back() {
-        // Only when amux genuinely provides nothing do we keep the sentinel.
+        // Only when routerone genuinely provides nothing do we keep the sentinel.
         let body = json!({ "data": { "status": "failed", "error": null } });
         match classify_poll(&body) {
             PollOutcome::Failed(reason) => assert_eq!(
@@ -720,9 +721,9 @@ mod tests {
 
     #[test]
     fn classify_poll_tolerates_flat_shape() {
-        // Defensive fallback: if Amux ever returns a flat (un-nested) body,
+        // Defensive fallback: if Routerone ever returns a flat (un-nested) body,
         // the root-level status is still honored.
-        let body = json!({ "status": "completed", "url": "https://cdn.amux.ai/x.mp4" });
+        let body = json!({ "status": "completed", "url": "https://cdn.routerone.ai/x.mp4" });
         assert!(
             matches!(classify_poll(&body), PollOutcome::Done),
             "flat root status=completed must classify as Done"
@@ -733,11 +734,11 @@ mod tests {
     fn parse_urls_reads_nested_data_url() {
         let body = json!({
             "code": "success",
-            "data": { "status": "succeeded", "url": "https://cdn.amux.ai/x.mp4" }
+            "data": { "status": "succeeded", "url": "https://cdn.routerone.ai/x.mp4" }
         });
         assert_eq!(
             parse_urls(&body),
-            vec!["https://cdn.amux.ai/x.mp4".to_string()],
+            vec!["https://cdn.routerone.ai/x.mp4".to_string()],
             "the completed video URL must be extracted from data.url"
         );
     }
@@ -750,7 +751,7 @@ mod tests {
         // result at content.video_url.
         let body = json!({
             "id": "task_1", "model": "bytedance/seedance-2.0", "status": "succeeded",
-            "content": { "video_url": "https://cdn.amux.ai/v3.mp4" }
+            "content": { "video_url": "https://cdn.routerone.ai/v3.mp4" }
         });
         assert!(
             matches!(classify_poll(&body), PollOutcome::Done),
@@ -776,11 +777,11 @@ mod tests {
     fn parse_urls_reads_v3_content_video_url() {
         let body = json!({
             "status": "succeeded",
-            "content": { "video_url": "https://cdn.amux.ai/v3.mp4" }
+            "content": { "video_url": "https://cdn.routerone.ai/v3.mp4" }
         });
         assert_eq!(
             parse_urls(&body),
-            vec!["https://cdn.amux.ai/v3.mp4".to_string()],
+            vec!["https://cdn.routerone.ai/v3.mp4".to_string()],
             "the v3 result URL must be read from content.video_url"
         );
     }
@@ -792,7 +793,7 @@ mod tests {
             "ratio": "16:9", "seed": 42, "generate_audio": true
         });
         let body = build_body(
-            &AmuxRequestShape::Seedance2TextToVideo,
+            &RouteroneRequestShape::Seedance2TextToVideo,
             "bytedance/seedance-2.0",
             &input,
         )
@@ -840,7 +841,7 @@ mod tests {
             "output_format": "mov",
         });
         let body = build_body(
-            &AmuxRequestShape::Seedance2TextToVideo,
+            &RouteroneRequestShape::Seedance2TextToVideo,
             "bytedance/seedance-2.5",
             &input,
         )
@@ -853,7 +854,7 @@ mod tests {
     fn build_body_omits_output_format_when_absent() {
         let input = serde_json::json!({ "prompt": "a cat" });
         let body = build_body(
-            &AmuxRequestShape::Seedance2TextToVideo,
+            &RouteroneRequestShape::Seedance2TextToVideo,
             "bytedance/seedance-2.0",
             &input,
         )
@@ -865,7 +866,7 @@ mod tests {
     fn build_body_i2v_appends_first_frame_image_item() {
         let input = json!({ "prompt": "walk", "image_urls": ["https://x/first.png"] });
         let body = build_body(
-            &AmuxRequestShape::Seedance2ImageToVideo,
+            &RouteroneRequestShape::Seedance2ImageToVideo,
             "bytedance/seedance-2.0",
             &input,
         )
@@ -883,7 +884,7 @@ mod tests {
     #[test]
     fn build_body_i2v_accepts_single_image_url() {
         let body = build_body(
-            &AmuxRequestShape::Seedance2ImageToVideo,
+            &RouteroneRequestShape::Seedance2ImageToVideo,
             "bytedance/seedance-2.0",
             &json!({ "prompt": "walk", "image": "https://x/first.png" }),
         )
@@ -904,7 +905,7 @@ mod tests {
         for model in ["bytedance/seedance-2.0", "bytedance/seedance-2.0-fast"] {
             for watermark in [false, true] {
                 let body = build_body(
-                    &AmuxRequestShape::Seedance2TextToVideo,
+                    &RouteroneRequestShape::Seedance2TextToVideo,
                     model,
                     &json!({
                         "prompt": "walk",
@@ -947,7 +948,7 @@ mod tests {
             "duration": 4
         });
         let body = build_body(
-            &AmuxRequestShape::Seedance2ReferenceToVideo,
+            &RouteroneRequestShape::Seedance2ReferenceToVideo,
             "bytedance/seedance-2.0",
             &input,
         )
@@ -970,7 +971,7 @@ mod tests {
     #[test]
     fn build_body_r2v_accepts_images_alone_and_skips_blank_urls() {
         let body = build_body(
-            &AmuxRequestShape::Seedance2ReferenceToVideo,
+            &RouteroneRequestShape::Seedance2ReferenceToVideo,
             "bytedance/seedance-2.5",
             &json!({ "prompt": "p", "image_urls": ["https://x/a.png", " "], "video_urls": [] }),
         )
@@ -987,7 +988,7 @@ mod tests {
     fn build_body_r2v_without_references_is_rejected() {
         assert!(
             build_body(
-                &AmuxRequestShape::Seedance2ReferenceToVideo,
+                &RouteroneRequestShape::Seedance2ReferenceToVideo,
                 "bytedance/seedance-2.0",
                 &json!({ "prompt": "p", "image_urls": [] }),
             )
@@ -998,10 +999,11 @@ mod tests {
 
     #[test]
     fn r2v_request_shape_deserializes_from_config_name() {
-        let shape: AmuxRequestShape = serde_json::from_value(json!("seedance2_reference_to_video"))
-            .expect("the TOML name parses");
+        let shape: RouteroneRequestShape =
+            serde_json::from_value(json!("seedance2_reference_to_video"))
+                .expect("the TOML name parses");
         assert!(
-            matches!(shape, AmuxRequestShape::Seedance2ReferenceToVideo),
+            matches!(shape, RouteroneRequestShape::Seedance2ReferenceToVideo),
             "`seedance2_reference_to_video` selects the reference shape"
         );
     }
@@ -1016,7 +1018,9 @@ mod tests {
         });
         assert_eq!(
             task_usage(&body),
-            Some(json!({ "completion_tokens": 302400, "total_tokens": 302400, "output_seconds": 4.0 })),
+            Some(
+                json!({ "completion_tokens": 302400, "total_tokens": 302400, "output_seconds": 4.0 })
+            ),
             "billed tokens pass through and the delivered length is added as output_seconds"
         );
         assert_eq!(
@@ -1044,7 +1048,7 @@ mod tests {
     #[test]
     fn build_body_i2v_appends_last_frame_when_given() {
         let body = build_body(
-            &AmuxRequestShape::Seedance2ImageToVideo,
+            &RouteroneRequestShape::Seedance2ImageToVideo,
             "bytedance/seedance-2.5",
             &json!({
                 "prompt": "turn",
@@ -1063,7 +1067,7 @@ mod tests {
             "the last frame follows the first frame as a `last_frame` item"
         );
         let first_only = build_body(
-            &AmuxRequestShape::Seedance2ImageToVideo,
+            &RouteroneRequestShape::Seedance2ImageToVideo,
             "bytedance/seedance-2.0",
             &json!({ "prompt": "turn", "image_urls": ["https://x/first.png"], "last_frame_url": " " }),
         )
@@ -1082,7 +1086,7 @@ mod tests {
     #[test]
     fn build_body_t2v_ignores_media_fields() {
         let body = build_body(
-            &AmuxRequestShape::Seedance2TextToVideo,
+            &RouteroneRequestShape::Seedance2TextToVideo,
             "bytedance/seedance-2.0",
             &json!({
                 "prompt": "p",
@@ -1104,7 +1108,7 @@ mod tests {
         let input = json!({ "prompt": "walk" });
         assert!(
             build_body(
-                &AmuxRequestShape::Seedance2ImageToVideo,
+                &RouteroneRequestShape::Seedance2ImageToVideo,
                 "bytedance/seedance-2.0",
                 &input
             )
@@ -1117,7 +1121,7 @@ mod tests {
     fn build_body_prompt_is_optional_with_media_only() {
         for prompt in [json!(""), json!("  "), Value::Null] {
             let i2v = build_body(
-                &AmuxRequestShape::Seedance2ImageToVideo,
+                &RouteroneRequestShape::Seedance2ImageToVideo,
                 "bytedance/seedance-2.5",
                 &json!({ "prompt": prompt, "image_urls": ["https://x/first.png"] }),
             )
@@ -1131,7 +1135,7 @@ mod tests {
                 "no text item for {prompt}"
             );
             let r2v = build_body(
-                &AmuxRequestShape::Seedance2ReferenceToVideo,
+                &RouteroneRequestShape::Seedance2ReferenceToVideo,
                 "bytedance/seedance-2.5",
                 &json!({ "prompt": prompt, "audio_urls": ["https://x/s.mp3"] }),
             )
@@ -1139,7 +1143,7 @@ mod tests {
             assert_eq!(r2v["content"][0]["role"], json!("reference_audio"));
             assert!(
                 build_body(
-                    &AmuxRequestShape::Seedance2TextToVideo,
+                    &RouteroneRequestShape::Seedance2TextToVideo,
                     "bytedance/seedance-2.5",
                     &json!({ "prompt": prompt }),
                 )
@@ -1160,7 +1164,7 @@ mod tests {
             "duration": -1
         });
         let body = build_body(
-            &AmuxRequestShape::Seedance2ReferenceToVideo,
+            &RouteroneRequestShape::Seedance2ReferenceToVideo,
             "bytedance/seedance-2.5",
             &input,
         )
@@ -1173,7 +1177,7 @@ mod tests {
         );
         assert_eq!(body["ratio"], json!("adaptive"));
         let t2v = build_body(
-            &AmuxRequestShape::Seedance2TextToVideo,
+            &RouteroneRequestShape::Seedance2TextToVideo,
             "bytedance/seedance-2.5",
             &json!({ "prompt": "p", "omni_reference_task_type": "edit" }),
         )
@@ -1182,5 +1186,38 @@ mod tests {
             t2v.get("omni_reference_task_type").is_none(),
             "only reference-to-video has a task type"
         );
+    }
+}
+
+#[cfg(test)]
+mod routerone_provider_name_tests {
+    use super::*;
+
+    #[test]
+    fn the_pre_rename_provider_name_still_parses() {
+        let cfg: crate::variant::media::MediaProxyConfig = serde_json::from_value(json!({
+            "provider": "amux",
+            "path": "bytedance/seedance-2.0",
+            "async_submission": true,
+            "request_shape": "seedance2_text_to_video",
+        }))
+        .expect("`provider = \"amux\"` must keep loading");
+        assert!(
+            matches!(cfg, crate::variant::media::MediaProxyConfig::Routerone(_)),
+            "the legacy name maps to the routerone provider"
+        );
+    }
+
+    #[test]
+    fn proxy_config_parses_from_the_routerone_toml_name() {
+        // The rendered TOML carries `provider = "routerone"` (tz_config_render
+        // emits `proxy.provider = <models.source>`); the serde tag must match.
+        let cfg: RouteroneMediaProxyConfig = serde_json::from_value(json!({
+            "provider": "routerone",
+            "path": "bytedance/seedance-2.0",
+            "request_shape": "seedance2_text_to_video",
+        }))
+        .expect("`provider = \"routerone\"` must deserialize into the media proxy config");
+        assert_eq!(cfg.path.as_ref(), "bytedance/seedance-2.0");
     }
 }
