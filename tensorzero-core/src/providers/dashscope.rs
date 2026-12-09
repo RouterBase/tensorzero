@@ -11,13 +11,15 @@
 //!   terminal. Success carries `output.video_url` and `usage.{duration,
 //!   input_video_duration, output_video_duration}` (seconds, floats).
 //!
-//! `{base}` is the variant's `api_base`, the region's DashScope host
-//! (`https://dashscope.aliyuncs.com` in Beijing, `https://dashscope-intl.aliyuncs.com`
-//! in Singapore), rendered per region like Ark's. `DASHSCOPE_WORKSPACE_API_BASE`
-//! overrides it with a workspace-specific host
-//! (`https://{WorkspaceId}.{region}.maas.aliyuncs.com`) when one is set. The
-//! model, the host and the key (`DASHSCOPE_API_KEY`) must all belong to the
-//! same region. With neither, the call fails with a configuration error.
+//! `{base}` is the variant's `api_base`, and the key is read from the env var
+//! named by `api_key_env` (default `DASHSCOPE_API_KEY`). Any upstream speaking
+//! this protocol works: Aliyun's own host (`https://dashscope.aliyuncs.com`) or a
+//! reseller's pass-through of it (Novita / PPIO
+//! `https://api.novita.ai/v3/aliyun-cn`, `NOVITA_API_KEY`). For a variant keyed
+//! by `DASHSCOPE_API_KEY`, `DASHSCOPE_WORKSPACE_API_BASE` overrides the host
+//! with a workspace-specific one (`https://{WorkspaceId}.{region}.maas.aliyuncs.com`).
+//! Failover between upstreams is the function's job (TensorZero's
+//! `experimentation` with `fallback_variants`), not this provider's.
 //!
 //! The task is polled in the background (the protocol has no upstream callback)
 //! and reported to RouterBase's media callback. The success callback carries
@@ -99,10 +101,13 @@ pub struct DashscopeMediaProxyConfig {
     /// The upstream model id, sent as the body `model` (e.g. `happywan`,
     /// `happywan-prime`). The create and task routes are fixed.
     pub path: Arc<str>,
-    /// The region's DashScope host. `DASHSCOPE_WORKSPACE_API_BASE` wins when
-    /// set.
+    /// The upstream host. `DASHSCOPE_WORKSPACE_API_BASE` wins when set and the
+    /// variant is keyed by `DASHSCOPE_API_KEY`.
     #[serde(default)]
     pub api_base: Option<String>,
+    /// The env var holding this variant's key (default `DASHSCOPE_API_KEY`).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
     /// Return the task id as soon as the upstream accepts the task and poll in
     /// the background. Without it the inference call blocks until the video is
     /// done (minutes).
@@ -140,8 +145,14 @@ impl DashscopeProvider {
     ) -> Result<String, Error> {
         let callback_url =
             callback_url.ok_or_else(|| invalid("media proxy requires a callback_url"))?;
-        let api_key = get_api_key(dynamic_api_keys)?;
-        let base = api_base(proxy.api_base.as_deref())?;
+        let key_env = proxy
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or(API_KEY_ENV);
+        let api_key = get_api_key(dynamic_api_keys, key_env)?;
+        let base = api_base(proxy.api_base.as_deref(), key_env)?;
         let body = build_body(proxy.request_shape, &proxy.path, input)?;
         let raw_request = serde_json::to_string(&body).unwrap_or_default();
 
@@ -213,24 +224,32 @@ fn invalid(message: impl Into<String>) -> Error {
     })
 }
 
-fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, Error> {
-    if let Some(key) = dynamic_api_keys.get(API_KEY_ENV) {
+fn get_api_key(
+    dynamic_api_keys: &InferenceCredentials,
+    key_env: &str,
+) -> Result<SecretString, Error> {
+    if let Some(key) = dynamic_api_keys.get(key_env) {
         return Ok(SecretString::from(key.expose_secret().to_string()));
     }
-    std::env::var(API_KEY_ENV)
+    std::env::var(key_env)
         .ok()
         .filter(|k| !k.trim().is_empty())
         .map(SecretString::from)
         .ok_or_else(|| {
             Error::new(ErrorDetails::ApiKeyMissing {
                 provider_name: PROVIDER_NAME.to_string(),
-                message: format!("{API_KEY_ENV} is not configured"),
+                message: format!("{key_env} is not configured"),
             })
         })
 }
 
-fn api_base(configured: Option<&str>) -> Result<String, Error> {
-    resolve_base(DASHSCOPE_WORKSPACE_API_BASE.as_deref(), configured).ok_or_else(|| {
+/// The workspace override is a DashScope host, so it only applies to a
+/// variant keyed by the DashScope key.
+fn api_base(configured: Option<&str>, key_env: &str) -> Result<String, Error> {
+    let workspace = (key_env == API_KEY_ENV)
+        .then(|| DASHSCOPE_WORKSPACE_API_BASE.as_deref())
+        .flatten();
+    resolve_base(workspace, configured).ok_or_else(|| {
         Error::new(ErrorDetails::InvalidBaseUrl {
             message: format!(
                 "no DashScope host: the variant has no `api_base` and {API_BASE_ENV} is not set"
@@ -1068,6 +1087,29 @@ mod tests {
         );
         assert_eq!(resolve_base(None, Some("  ")), None, "blank is no host");
         assert_eq!(resolve_base(None, None), None);
+    }
+
+    #[test]
+    fn a_variant_names_its_own_key() {
+        let proxy: DashscopeMediaProxyConfig = serde_json::from_value(json!({
+            "path": "happywan",
+            "api_base": "https://api.novita.ai/v3/aliyun-cn",
+            "api_key_env": "NOVITA_API_KEY",
+            "async_submission": true,
+            "request_shape": "happywan_text_to_video",
+        }))
+        .unwrap();
+        assert_eq!(proxy.api_key_env.as_deref(), Some("NOVITA_API_KEY"));
+        assert_eq!(
+            api_base(proxy.api_base.as_deref(), "NOVITA_API_KEY").unwrap(),
+            "https://api.novita.ai/v3/aliyun-cn",
+            "a reseller variant keeps its own host"
+        );
+        assert_eq!(
+            task_url("https://api.novita.ai/v3/aliyun-cn", "t1"),
+            "https://api.novita.ai/v3/aliyun-cn/api/v1/tasks/t1",
+            "the task is polled on the same pass-through"
+        );
     }
 
     #[test]
