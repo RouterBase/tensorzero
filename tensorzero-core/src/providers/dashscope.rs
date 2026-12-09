@@ -39,12 +39,11 @@
 //! lets the model pick any length up to 45 s, which a hold sized for the
 //! requested length would not cover.
 
-use lazy_static::lazy_static;
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
@@ -84,13 +83,15 @@ const CALLBACK_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// Output length sent when the caller names none (seconds).
 const DEFAULT_DURATION: i64 = 5;
 
-lazy_static! {
-    // Empty counts as unset: docker-compose passes `${DASHSCOPE_WORKSPACE_API_BASE:-}`.
-    static ref DASHSCOPE_WORKSPACE_API_BASE: Option<String> = std::env::var(API_BASE_ENV)
+// Empty counts as unset: docker-compose passes `${DASHSCOPE_WORKSPACE_API_BASE:-}`.
+// A `LazyLock`, not `lazy_static!`: the macro's generated `Deref` returns
+// `&Option<String>`, which clippy's `ref_option` rejects.
+static DASHSCOPE_WORKSPACE_API_BASE: LazyLock<Option<String>> = LazyLock::new(|| {
+    std::env::var(API_BASE_ENV)
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
-}
+        .filter(|s| !s.is_empty())
+});
 
 pub struct DashscopeProvider;
 
