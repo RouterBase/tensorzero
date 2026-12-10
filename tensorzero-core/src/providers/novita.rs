@@ -1906,6 +1906,26 @@ fn media_callback_success_body(
     urls: &[String],
     usage: Option<&Value>,
 ) -> Value {
+    // Inline results (`data:` URIs from the Gemini-native and OAI-native
+    // image shapes) go out once, as the top-level `resultUrls` that
+    // RouterBase reads when there is no `resultJson`. The usual shape repeats
+    // the list four times, which is nothing for URLs but turned a 41.7 MB 8K
+    // JPEG (55.6 MB of base64) into a ~230 MB callback, past RouterBase's
+    // 128 MB limit (2026-12-11).
+    if urls.iter().any(|u| u.starts_with("data:")) {
+        let mut body = json!({
+            "taskId": task_id,
+            "task_id": task_id,
+            "state": "success",
+            "resultUrls": urls,
+            "data": { "taskId": task_id, "task_id": task_id },
+        });
+        if let Some(usage) = usage {
+            body["usage"] = usage.clone();
+            body["data"]["usage"] = usage.clone();
+        }
+        return body;
+    }
     let mut body = json!({
         "taskId": task_id,
         "task_id": task_id,
@@ -3439,6 +3459,37 @@ mod gpt_image_usage_tests {
         assert_eq!(body["data"]["usage"], usage);
         assert_eq!(body["state"], "success");
         assert_eq!(body["resultUrls"], json!(urls));
+    }
+
+    #[test]
+    fn inline_results_are_sent_once() {
+        let urls = vec!["data:image/jpeg;base64,QUJD".to_string()];
+        let body = media_callback_success_body("novita-1", "{\"resultUrls\":[]}", &urls, None);
+        assert_eq!(
+            body["resultUrls"],
+            json!(urls),
+            "the one copy RouterBase reads"
+        );
+        assert!(
+            body.get("resultJson").is_none()
+                && body["data"].get("resultJson").is_none()
+                && body["data"].get("resultUrls").is_none(),
+            "an inline image must not be repeated in the callback: {body}"
+        );
+        assert_eq!(
+            body["data"]["taskId"], "novita-1",
+            "the task id is still reported"
+        );
+        let occurrences = body.to_string().matches("QUJD").count();
+        assert_eq!(occurrences, 1, "the base64 payload appears exactly once");
+    }
+
+    #[test]
+    fn url_results_keep_every_field() {
+        let urls = vec!["https://cdn.example/a.png".to_string()];
+        let body = media_callback_success_body("novita-1", "{}", &urls, None);
+        assert_eq!(body["resultJson"], "{}");
+        assert_eq!(body["data"]["resultUrls"], json!(urls));
     }
 
     #[test]
