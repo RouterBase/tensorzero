@@ -671,9 +671,17 @@ async fn infer_gemini_native(
 /// Map the flat RouterBase params onto a `generateContent` request.
 ///
 /// - `size` (or the api's default `resolution`) → `imageConfig.imageSize` when
-///   it is a Gemini tier (`1K` / `2K` / `4K`); pixel sizes such as `1024x1024`
+///   it is a Gemini tier (`1K` / `2K` / `4K` / `8K`; `8K` is Nano Banana 3
+///   only, which the api's schema enforces); pixel sizes such as `1024x1024`
 ///   from OpenAI-style callers are dropped, leaving the upstream default (1K).
 /// - `aspect_ratio` → `imageConfig.aspectRatio`.
+/// - `background` (`auto` / `opaque` / `transparent`) → `imageConfig.background`
+///   (Nano Banana 3: native alpha, a transparent PNG).
+/// - `task` → `imageConfig.task`: `svg_layering` (`SVG_LAYERING`, a layered
+///   SVG plus a PNG preview) or `upscale` (`UPSCALE`, the reference image
+///   re-rendered at `size`). An upscale request carries only the image: no
+///   text part, IMAGE-only output and no `aspectRatio` (each of those is a
+///   400 upstream, checked live 2026-12-10).
 /// - `thinking_level` (`minimal` / `medium` / `high`) → `thinkingConfig.thinkingLevel`.
 /// - `web_search` / `image_search` → one `google_search` tool with those
 ///   `searchTypes`.
@@ -684,8 +692,19 @@ fn build_gemini_native_request(
     body: &serde_json::Map<String, Value>,
     images: &[(Vec<u8>, String)],
 ) -> Value {
+    let task = body
+        .get("task")
+        .and_then(Value::as_str)
+        .map(|t| t.trim().to_ascii_lowercase())
+        .and_then(|t| match t.as_str() {
+            "svg_layering" => Some("SVG_LAYERING"),
+            "upscale" => Some("UPSCALE"),
+            _ => None,
+        });
+    let upscale = task == Some("UPSCALE");
+
     let mut parts = Vec::with_capacity(images.len() + 1);
-    if let Some(prompt) = body.get("prompt").and_then(Value::as_str) {
+    if !upscale && let Some(prompt) = body.get("prompt").and_then(Value::as_str) {
         parts.push(json!({ "text": prompt }));
     }
     for (bytes, mime) in images {
@@ -697,17 +716,32 @@ fn build_gemini_native_request(
     let mut image_config = serde_json::Map::new();
     let tier = ["size", "resolution"].iter().find_map(|key| {
         let value = body.get(*key)?.as_str()?.trim().to_uppercase();
-        matches!(value.as_str(), "1K" | "2K" | "4K").then_some(value)
+        matches!(value.as_str(), "1K" | "2K" | "4K" | "8K").then_some(value)
     });
     if let Some(tier) = tier {
         image_config.insert("imageSize".into(), Value::from(tier));
     }
-    if let Some(ratio) = body.get("aspect_ratio").and_then(Value::as_str) {
+    if !upscale && let Some(ratio) = body.get("aspect_ratio").and_then(Value::as_str) {
         image_config.insert("aspectRatio".into(), Value::from(ratio));
+    }
+    if let Some(background) = body
+        .get("background")
+        .and_then(Value::as_str)
+        .filter(|b| matches!(*b, "auto" | "opaque" | "transparent"))
+    {
+        image_config.insert("background".into(), Value::from(background));
+    }
+    if let Some(task) = task {
+        image_config.insert("task".into(), Value::from(task));
     }
 
     let mut generation_config = serde_json::Map::new();
-    generation_config.insert("responseModalities".into(), json!(["TEXT", "IMAGE"]));
+    let modalities = if upscale {
+        json!(["IMAGE"])
+    } else {
+        json!(["TEXT", "IMAGE"])
+    };
+    generation_config.insert("responseModalities".into(), modalities);
     if !image_config.is_empty() {
         generation_config.insert("imageConfig".into(), Value::Object(image_config));
     }
@@ -1099,6 +1133,8 @@ fn build_body(shape: &NovitaRequestShape, input: &Value) -> Result<Value, Error>
             "thinking_level",
             "web_search",
             "image_search",
+            "background",
+            "task",
         ],
         NovitaRequestShape::GeminiNativeEdit => &[
             "size",
@@ -1108,6 +1144,8 @@ fn build_body(shape: &NovitaRequestShape, input: &Value) -> Result<Value, Error>
             "web_search",
             "image_search",
             "image_urls",
+            "background",
+            "task",
         ],
         // OAI-native protocol: parameters per OpenAI's Image API. `moderation`
         // is generation-only (Novita documents it as ineffective on edits).
@@ -3127,6 +3165,93 @@ mod gemini_native_tests {
         assert!(
             request.get("tools").is_none(),
             "no search tool unless a search type is enabled"
+        );
+    }
+
+    #[test]
+    fn request_maps_nano_banana_3_size_background_and_svg_task() {
+        let request = build_gemini_native_request(
+            &body(json!({
+                "prompt": "a mountain logo",
+                "size": "8k",
+                "aspect_ratio": "1:1",
+                "background": "transparent",
+                "task": "svg_layering",
+            })),
+            &[],
+        );
+        assert_eq!(
+            request["generationConfig"],
+            json!({
+                "responseModalities": ["TEXT", "IMAGE"],
+                "imageConfig": {
+                    "imageSize": "8K",
+                    "aspectRatio": "1:1",
+                    "background": "transparent",
+                    "task": "SVG_LAYERING",
+                },
+            }),
+            "8K, the background and the SVG task must all reach `imageConfig`"
+        );
+        assert_eq!(
+            request["contents"][0]["parts"],
+            json!([{"text": "a mountain logo"}]),
+            "an SVG request keeps its prompt"
+        );
+    }
+
+    #[test]
+    fn upscale_sends_only_the_image_and_asks_for_image_output() {
+        let request = build_gemini_native_request(
+            &body(json!({
+                "prompt": "upscale this",
+                "size": "4K",
+                "aspect_ratio": "16:9",
+                "task": "UPSCALE",
+            })),
+            &[(vec![1, 2, 3], "image/jpeg".to_string())],
+        );
+        assert_eq!(
+            request["contents"][0]["parts"],
+            json!([{"inlineData": {"mimeType": "image/jpeg", "data": "AQID"}}]),
+            "an upscale carries the image alone: a text part is a 400 upstream"
+        );
+        assert_eq!(
+            request["generationConfig"],
+            json!({
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {"imageSize": "4K", "task": "UPSCALE"},
+            }),
+            "upscale must ask for IMAGE only and drop `aspectRatio` (both 400 upstream)"
+        );
+    }
+
+    #[test]
+    fn request_drops_unknown_backgrounds_and_tasks() {
+        let request = build_gemini_native_request(
+            &body(json!({"prompt": "x", "background": "blue", "task": "layers"})),
+            &[],
+        );
+        assert!(
+            request["generationConfig"].get("imageConfig").is_none(),
+            "an unknown background or task must not be forwarded"
+        );
+    }
+
+    #[test]
+    fn svg_layering_delivers_the_svg_and_its_png_preview() {
+        let raw = json!({"candidates": [{"content": {"parts": [
+            {"text": "drafting layers", "thought": true},
+            {"inlineData": {"mimeType": "image/svg+xml", "data": "PHN2Zz4="}},
+            {"inlineData": {"mimeType": "image/png", "data": "PREVIEW"}},
+        ]}}]});
+        assert_eq!(
+            gemini_native_images(&raw),
+            vec![
+                "data:image/svg+xml;base64,PHN2Zz4=".to_string(),
+                "data:image/png;base64,PREVIEW".to_string(),
+            ],
+            "an SVG-layering answer must deliver both the SVG and the flattened PNG preview"
         );
     }
 
