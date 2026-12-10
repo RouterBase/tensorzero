@@ -677,6 +677,11 @@ async fn infer_gemini_native(
 /// - `aspect_ratio` → `imageConfig.aspectRatio`.
 /// - `background` (`auto` / `opaque` / `transparent`) → `imageConfig.background`
 ///   (Nano Banana 3: native alpha, a transparent PNG).
+/// - An `8K` image that needs no alpha (no `transparent` background, not an
+///   SVG task) is requested as JPEG via `imageConfig.imageOutputOptions`.
+///   Left to itself the upstream sometimes answers 8K with a ~176 MB PNG,
+///   ~235 MB as the base64 media callback, past its 128 MB limit; as JPEG it
+///   is tens of MB. Smaller sizes keep the upstream's own format.
 /// - `task` → `imageConfig.task`: `svg_layering` (`SVG_LAYERING`, a layered
 ///   SVG plus a PNG preview) or `upscale` (`UPSCALE`, the reference image
 ///   re-rendered at `size`). An upscale request carries only the image: no
@@ -733,6 +738,14 @@ fn build_gemini_native_request(
     }
     if let Some(task) = task {
         image_config.insert("task".into(), Value::from(task));
+    }
+    let needs_alpha = image_config.get("background").and_then(Value::as_str) == Some("transparent")
+        || task == Some("SVG_LAYERING");
+    if image_config.get("imageSize").and_then(Value::as_str) == Some("8K") && !needs_alpha {
+        image_config.insert(
+            "imageOutputOptions".into(),
+            json!({ "mimeType": "image/jpeg" }),
+        );
     }
 
     let mut generation_config = serde_json::Map::new();
@@ -3197,6 +3210,43 @@ mod gemini_native_tests {
             request["contents"][0]["parts"],
             json!([{"text": "a mountain logo"}]),
             "an SVG request keeps its prompt"
+        );
+    }
+
+    #[test]
+    fn an_8k_image_without_alpha_is_requested_as_jpeg() {
+        let request = build_gemini_native_request(
+            &body(json!({"prompt": "rice fields", "size": "8K", "aspect_ratio": "16:9"})),
+            &[],
+        );
+        assert_eq!(
+            request["generationConfig"]["imageConfig"]["imageOutputOptions"],
+            json!({"mimeType": "image/jpeg"}),
+            "an opaque 8K image must be asked for as JPEG so its callback stays under 128 MB"
+        );
+        for extra in [
+            json!({"background": "transparent"}),
+            json!({"task": "svg_layering"}),
+        ] {
+            let mut params = json!({"prompt": "x", "size": "8K"});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let request = build_gemini_native_request(&body(params), &[]);
+            assert!(
+                request["generationConfig"]["imageConfig"]
+                    .get("imageOutputOptions")
+                    .is_none(),
+                "transparency and SVG need PNG, so no JPEG override: {extra}"
+            );
+        }
+        let request = build_gemini_native_request(&body(json!({"prompt": "x", "size": "4K"})), &[]);
+        assert!(
+            request["generationConfig"]["imageConfig"]
+                .get("imageOutputOptions")
+                .is_none(),
+            "sizes below 8K keep the upstream's own format"
         );
     }
 
