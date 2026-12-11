@@ -16,6 +16,7 @@ use tokio_stream::wrappers::IntervalStream;
 use autopilot_worker::{AutopilotWorkerConfig, AutopilotWorkerHandle, spawn_autopilot_worker};
 use durable_tools::{EmbeddedClient, WorkerOptions};
 use tensorzero_auth::constants::{DEFAULT_ORGANIZATION, DEFAULT_WORKSPACE};
+use tensorzero_auth::static_key::StaticServiceKey;
 use tensorzero_core::config::{Config, ConfigFileGlob};
 use tensorzero_core::db::clickhouse::migration_manager::manual_run_clickhouse_migrations;
 use tensorzero_core::db::postgres::{PostgresConnectionInfo, manual_run_postgres_migrations};
@@ -264,6 +265,25 @@ async fn run() -> Result<(), ExitCode> {
     }
     let base_path = base_path.trim_end_matches("/");
 
+    // RouterBase: resolve the static service key before validate-and-exit, so
+    // a missing or malformed key fails the config check too.
+    let static_key = match (
+        config.gateway.auth.enabled,
+        config.gateway.auth.static_key_env.as_deref(),
+    ) {
+        (true, Some(var)) => Some(StaticServiceKey::from_env(var).map_err(|e| {
+            tracing::error!("{e}");
+            ExitCode::FAILURE
+        })?),
+        (false, Some(_)) => {
+            tracing::warn!(
+                "`gateway.auth.static_key_env` is set but `gateway.auth.enabled` is false, so no key is checked."
+            );
+            None
+        }
+        (_, None) => None,
+    };
+
     if args.early_exit_commands.validate_and_exit {
         tracing::info!("Config file is valid. Exiting.");
         return Ok(());
@@ -274,6 +294,7 @@ async fn run() -> Result<(), ExitCode> {
         delayed_log_config.otel_tracer.clone(),
         gateway_handle.app_state.clone(),
         metrics_handle,
+        static_key,
     );
 
     // Bind to the socket address specified in the CLI, config, or default to 0.0.0.0:3000
