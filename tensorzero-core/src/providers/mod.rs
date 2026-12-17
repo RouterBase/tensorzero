@@ -32,3 +32,4 @@ pub mod together;
 pub mod tripo;
 pub mod vllm;
 pub mod xai;
+pub mod xiaosuai;

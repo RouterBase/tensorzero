@@ -43,6 +43,7 @@ use crate::providers::minimax::{MinimaxMediaProxyConfig, MinimaxProvider};
 use crate::providers::novita::{NovitaMediaProxyConfig, NovitaProvider};
 use crate::providers::routerone::{RouteroneMediaProxyConfig, RouteroneProvider};
 use crate::providers::tripo::{TripoMediaProxyConfig, TripoProvider};
+use crate::providers::xiaosuai::{XiaosuaiMediaProxyConfig, XiaosuaiProvider};
 use crate::relay::TensorzeroRelay;
 
 use super::{InferenceConfig, ModelUsedInfo, Variant};
@@ -85,6 +86,7 @@ pub enum MediaProxyConfig {
     Hyper3d(Hyper3dMediaProxyConfig),
     Ark(ArkMediaProxyConfig),
     Dashscope(DashscopeMediaProxyConfig),
+    Xiaosuai(XiaosuaiMediaProxyConfig),
 }
 
 impl MediaConfig {
@@ -193,6 +195,16 @@ impl Variant for MediaConfig {
                     )
                     .await?
                 }
+                MediaProxyConfig::Xiaosuai(proxy) => {
+                    XiaosuaiProvider::infer_media_proxy(
+                        proxy,
+                        inference_params.media_generation.callback_url.as_deref(),
+                        &media_input,
+                        &clients.http_client,
+                        &clients.credentials,
+                    )
+                    .await?
+                }
             },
             None => {
                 return Err(Error::new(ErrorDetails::Config {
@@ -266,6 +278,7 @@ impl Variant for MediaConfig {
                 MediaProxyConfig::Hyper3d(proxy) => &proxy.path,
                 MediaProxyConfig::Ark(proxy) => &proxy.path,
                 MediaProxyConfig::Dashscope(proxy) => &proxy.path,
+                MediaProxyConfig::Xiaosuai(proxy) => &proxy.path,
             };
             if path.is_empty() {
                 return Err(ErrorDetails::Config {
