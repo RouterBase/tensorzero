@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
+use uuid::Uuid;
 
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{Error, ErrorDetails};
@@ -21,6 +22,25 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// state. Mirrors the Novita provider's 1h ceiling; the RouterBase worker does
 /// not retry (`MAX_ATTEMPTS = 1`), so this is the only budget.
 const ASYNC_TASK_TIMEOUT: Duration = Duration::from_secs(3600);
+/// One status read. A slow read is retried, not fatal.
+const POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// How long status reads may keep failing before the task's state is given up
+/// as unknown. A single failed read used to end the generation while the task
+/// went on running (and billing) upstream.
+pub(crate) const POLL_ERROR_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// A definite failure is returned as an error, which lets the gateway's
+/// `fallback_variants` resubmit to the model's direct upstream, only this
+/// soon after submitting: the fallback must still finish inside RouterBase's
+/// 70-minute claim on the generation. A later failure goes to the failure
+/// callback instead.
+const FALLBACK_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Shown to the caller when it is not known whether the task ran.
+const OUTCOME_UNKNOWN: &str = "The provider did not confirm the task. Please try again.";
+/// Attempts to deliver the success callback, `CALLBACK_RETRY_DELAY` x attempt
+/// apart: the video has been generated and billed by then.
+const CALLBACK_ATTEMPTS: u32 = 3;
+const CALLBACK_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 lazy_static! {
     // `unwrap_or_else` only fires on `Err`; an env var set to an empty string
@@ -77,6 +97,21 @@ pub enum RouteroneRequestShape {
 }
 
 impl RouteroneProvider {
+    /// Submit a Seedance task, wait for it, and deliver the video to
+    /// RouterBase's media callback.
+    ///
+    /// An `Err` is returned only for a definite failure: a refused submission,
+    /// or a task that ended `failed` / `cancelled` / `expired` within
+    /// [`FALLBACK_WINDOW`] of submitting. Neither is billed (Routerone creates
+    /// the ByteDance task after accepting ours, so ByteDance's own refusals,
+    /// such as `InvalidParameter`, arrive as a failed task). The gateway's
+    /// `fallback_variants` may then resubmit the same request to Ark directly.
+    ///
+    /// When the outcome is unknown (a submission without an answer, a status
+    /// that can no longer be read, a finished task without a video, a late
+    /// failure), a task may still be running or billed, and resubmitting could
+    /// pay twice. Those are reported through the failure callback and the
+    /// call returns `Ok`, so no fallback runs.
     pub async fn infer_media_proxy(
         proxy: &RouteroneMediaProxyConfig,
         callback_url: Option<&str>,
@@ -91,82 +126,277 @@ impl RouteroneProvider {
         })?;
         let api_key = get_api_key(dynamic_api_keys)?;
         let body = build_body(&proxy.request_shape, &proxy.path, input)?;
-        let url = format!("{}/api/v3/contents/generations/tasks", *ROUTERONE_API_BASE)
-            .parse::<Url>()
-            .map_err(|e| {
-                Error::new(ErrorDetails::InvalidBaseUrl {
-                    message: format!("Failed to construct Routerone URL: {e}"),
-                })
-            })?;
+        let tasks = SeedanceTasks {
+            name: PROVIDER_NAME,
+            provider_type: PROVIDER_TYPE,
+            tasks_url: format!("{}/api/v3/contents/generations/tasks", *ROUTERONE_API_BASE),
+            api_key: api_key.expose_secret(),
+        };
+        run_task(&tasks, http_client, callback_url, &body, ASYNC_TASK_TIMEOUT).await
+    }
+}
 
-        let response = http_client
+/// Run one Routerone task to the end; see [`RouteroneProvider::infer_media_proxy`]
+/// for which outcomes are errors.
+async fn run_task(
+    tasks: &SeedanceTasks<'_>,
+    http_client: &TensorzeroHttpClient,
+    callback_url: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<String, Error> {
+    let submitted = Instant::now();
+    let task_id = match tasks.submit(http_client, body).await {
+        Ok(task_id) => task_id,
+        Err(SubmitFailure::Refused(error)) => return Err(error),
+        Err(SubmitFailure::Unknown(reason)) => {
+            let task_id = format!("routerone-unconfirmed-{}", Uuid::now_v7());
+            tracing::error!("{PROVIDER_NAME} submission {task_id} has no answer: {reason}");
+            post_media_callback_failure(http_client, callback_url, &task_id, OUTCOME_UNKNOWN).await;
+            return Ok(task_id);
+        }
+    };
+
+    match tasks.wait(http_client, &task_id, timeout).await {
+        Ok(result) => {
+            deliver_result(http_client, callback_url, &task_id, &result).await;
+            Ok(task_id)
+        }
+        Err(TaskFailure::Failed(reason)) if submitted.elapsed() < FALLBACK_WINDOW => {
+            Err(Error::new(ErrorDetails::InferenceServer {
+                message: format!("{PROVIDER_NAME} generation failed: {reason}"),
+                provider_type: PROVIDER_TYPE.to_string(),
+                raw_request: None,
+                raw_response: None,
+            }))
+        }
+        Err(TaskFailure::Failed(reason)) => {
+            let message = format!("{PROVIDER_NAME} generation failed: {reason}");
+            tracing::error!("{PROVIDER_NAME} task {task_id} failed late: {reason}");
+            post_media_callback_failure(http_client, callback_url, &task_id, &message).await;
+            Ok(task_id)
+        }
+        Err(TaskFailure::Unknown(reason)) => {
+            tracing::error!("{PROVIDER_NAME} task {task_id}: {reason}");
+            post_media_callback_failure(http_client, callback_url, &task_id, &reason).await;
+            Ok(task_id)
+        }
+    }
+}
+
+/// A Seedance v3 tasks endpoint: `POST {tasks_url}` creates a task and
+/// `GET {tasks_url}/{id}` reads it. Routerone relays ByteDance's own API, so
+/// the same client serves Routerone and Ark (BytePlus ModelArk / Volcengine
+/// Ark) directly; only the URL, the key and the model id differ.
+pub(crate) struct SeedanceTasks<'a> {
+    /// Names the upstream in errors and logs (`Routerone`, `Ark`).
+    pub name: &'static str,
+    pub provider_type: &'static str,
+    pub tasks_url: String,
+    pub api_key: &'a str,
+}
+
+/// Why a submission did not yield a task.
+pub(crate) enum SubmitFailure {
+    /// The upstream answered with a refusal, or the request never left: no
+    /// task exists.
+    Refused(Error),
+    /// No answer (the request timed out or the connection dropped after it
+    /// was sent): a task may exist.
+    Unknown(String),
+}
+
+/// Why a task did not deliver a video.
+pub(crate) enum TaskFailure {
+    /// The task ended `failed` / `cancelled` / `expired`, with the upstream's
+    /// reason. Not billed.
+    Failed(String),
+    /// Its state is unknown: the deadline passed, or its status could not be
+    /// read for [`POLL_ERROR_WINDOW`].
+    Unknown(String),
+}
+
+impl SeedanceTasks<'_> {
+    /// Create the task and return its id.
+    pub(crate) async fn submit(
+        &self,
+        http_client: &TensorzeroHttpClient,
+        body: &Value,
+    ) -> Result<String, SubmitFailure> {
+        let raw_request = serde_json::to_string(body).unwrap_or_default();
+        let url = self.tasks_url.parse::<Url>().map_err(|e| {
+            SubmitFailure::Refused(Error::new(ErrorDetails::InvalidBaseUrl {
+                message: format!("Failed to construct {} URL: {e}", self.name),
+            }))
+        })?;
+        let response = match http_client
             .post(url)
-            .bearer_auth(api_key.expose_secret())
-            .json(&body)
+            .bearer_auth(self.api_key)
+            .json(body)
             .timeout(REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|e| {
-                Error::new(ErrorDetails::InferenceClient {
-                    message: format!("Routerone request failed: {e}"),
-                    status_code: e.status(),
-                    provider_type: PROVIDER_TYPE.to_string(),
-                    raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
-                    raw_response: None,
-                })
-            })?;
+        {
+            Ok(response) => response,
+            Err(e) if e.is_connect() => {
+                return Err(SubmitFailure::Refused(Error::new(
+                    ErrorDetails::InferenceClient {
+                        message: format!("{} request failed: {e}", self.name),
+                        status_code: e.status(),
+                        provider_type: self.provider_type.to_string(),
+                        raw_request: Some(raw_request),
+                        raw_response: None,
+                    },
+                )));
+            }
+            Err(e) => {
+                return Err(SubmitFailure::Unknown(format!(
+                    "{} request failed: {e}",
+                    self.name
+                )));
+            }
+        };
 
         let status = response.status();
         let raw = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Error::new(ErrorDetails::InferenceServer {
-                message: format!("Routerone returned {status}: {raw}"),
-                provider_type: PROVIDER_TYPE.to_string(),
-                raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
+        let refused = |message: String, raw: String| {
+            SubmitFailure::Refused(Error::new(ErrorDetails::InferenceServer {
+                message,
+                provider_type: self.provider_type.to_string(),
+                raw_request: Some(raw_request.clone()),
                 raw_response: Some(raw),
-            }));
+            }))
+        };
+        // The raw body stays in the message: RouterBase classifies the
+        // upstream error (moderation, invalid input) from its JSON.
+        if !status.is_success() {
+            return Err(refused(
+                format!("{} returned {status}: {raw}", self.name),
+                raw,
+            ));
         }
-
         let raw_json: Value = serde_json::from_str(&raw).map_err(|e| {
-            Error::new(ErrorDetails::InferenceServer {
-                message: format!("Failed to parse Routerone response: {e}"),
-                provider_type: PROVIDER_TYPE.to_string(),
-                raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
-                raw_response: Some(raw.clone()),
-            })
+            refused(
+                format!("Failed to parse {} response: {e}", self.name),
+                raw.clone(),
+            )
         })?;
-
-        // Submit returns `{ id, task_id, status: "queued", ... }`. Accept
-        // either `task_id` or `id`.
-        let task_id = raw_json
+        // Submit returns `{ id, ... }` (Routerone also sends `task_id`).
+        raw_json
             .get("task_id")
             .or_else(|| raw_json.get("id"))
             .and_then(Value::as_str)
+            .map(str::to_string)
             .ok_or_else(|| {
-                Error::new(ErrorDetails::InferenceServer {
-                    message: "Routerone submit response missing task_id/id".to_string(),
-                    provider_type: PROVIDER_TYPE.to_string(),
-                    raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
-                    raw_response: Some(raw.clone()),
-                })
-            })?
-            .to_string();
+                refused(
+                    format!("{} submit response missing task_id/id", self.name),
+                    raw.clone(),
+                )
+            })
+    }
 
-        let result_body = poll_async_result(http_client, api_key.expose_secret(), &task_id).await?;
-
-        let urls = parse_urls(&result_body);
-        if urls.is_empty() {
-            return Err(Error::new(ErrorDetails::InferenceServer {
-                message: "Routerone completed but returned no video URL".to_string(),
-                provider_type: PROVIDER_TYPE.to_string(),
-                raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
-                raw_response: Some(result_body.to_string()),
-            }));
+    /// Poll until the task finishes or `timeout` passes. Failed reads are
+    /// retried for [`POLL_ERROR_WINDOW`].
+    pub(crate) async fn wait(
+        &self,
+        http_client: &TensorzeroHttpClient,
+        task_id: &str,
+        timeout: Duration,
+    ) -> Result<Value, TaskFailure> {
+        let url = format!("{}/{task_id}", self.tasks_url);
+        let deadline = Instant::now() + timeout;
+        let mut failing_since: Option<Instant> = None;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(TaskFailure::Unknown(format!(
+                    "{} async task {task_id} did not complete within {}s",
+                    self.name,
+                    timeout.as_secs()
+                )));
+            }
+            match self.read(http_client, &url).await {
+                Ok(body) => {
+                    failing_since = None;
+                    match classify_poll(&body) {
+                        PollOutcome::Done => return Ok(body),
+                        PollOutcome::Failed(reason) => return Err(TaskFailure::Failed(reason)),
+                        PollOutcome::Pending => {}
+                    }
+                }
+                Err(reason) => {
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    tracing::warn!(
+                        "{} poll for task {task_id} failed ({}s into a run of errors): {reason}",
+                        self.name,
+                        since.elapsed().as_secs()
+                    );
+                    if since.elapsed() >= POLL_ERROR_WINDOW {
+                        return Err(TaskFailure::Unknown(format!(
+                            "{} task {task_id} status could not be read: {reason}",
+                            self.name
+                        )));
+                    }
+                }
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
 
-        let usage = task_usage(&result_body);
-        post_media_callback(http_client, callback_url, &task_id, &urls, usage.as_ref()).await?;
-        Ok(task_id)
+    /// One status read; every failure is an `Err` the caller tolerates.
+    async fn read(&self, http_client: &TensorzeroHttpClient, url: &str) -> Result<Value, String> {
+        let response = http_client
+            .get(url)
+            .bearer_auth(self.api_key)
+            .timeout(POLL_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        let raw = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("HTTP {status}: {raw}"));
+        }
+        serde_json::from_str(&raw).map_err(|e| format!("unparseable poll response: {e}"))
+    }
+}
+
+/// Send a finished task's video to RouterBase, or a failure when it finished
+/// without one. The video is billed by then, so the callback is retried.
+pub(crate) async fn deliver_result(
+    http_client: &TensorzeroHttpClient,
+    callback_url: &str,
+    task_id: &str,
+    result: &Value,
+) {
+    let urls = parse_urls(result);
+    if urls.is_empty() {
+        tracing::error!("Seedance task {task_id} completed but returned no video URL: {result}");
+        post_media_callback_failure(
+            http_client,
+            callback_url,
+            task_id,
+            "Generation completed but returned no video",
+        )
+        .await;
+        return;
+    }
+    let usage = task_usage(result);
+    let mut attempt = 1;
+    loop {
+        match post_media_callback(http_client, callback_url, task_id, &urls, usage.as_ref()).await {
+            Ok(()) => return,
+            Err(e) if attempt < CALLBACK_ATTEMPTS => {
+                tracing::warn!(
+                    "Success callback for task {task_id} failed (attempt {attempt}/{CALLBACK_ATTEMPTS}): {e}"
+                );
+                tokio::time::sleep(CALLBACK_RETRY_DELAY * attempt).await;
+                attempt += 1;
+            }
+            Err(e) => {
+                tracing::error!("Success callback for task {task_id} failed: {e}");
+                return;
+            }
+        }
     }
 }
 
@@ -200,7 +430,11 @@ fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, 
 /// media "Text (optional)" is all Ark asks for, so an empty prompt sends no
 /// text item. Reference-to-video also forwards `omni_reference_task_type`
 /// (Seedance 2.5: `auto` / `reference` / `edit` / `extend`).
-fn build_body(shape: &RouteroneRequestShape, model: &str, input: &Value) -> Result<Value, Error> {
+pub(crate) fn build_body(
+    shape: &RouteroneRequestShape,
+    model: &str,
+    input: &Value,
+) -> Result<Value, Error> {
     let prompt = input
         .get("prompt")
         .and_then(Value::as_str)
@@ -476,83 +710,6 @@ fn extract_failure_reason(body: &Value, task: &Value) -> String {
     "(no reason given)".to_string()
 }
 
-async fn poll_async_result(
-    http_client: &TensorzeroHttpClient,
-    api_key: &str,
-    task_id: &str,
-) -> Result<Value, Error> {
-    let url = format!(
-        "{}/api/v3/contents/generations/tasks/{task_id}",
-        *ROUTERONE_API_BASE
-    );
-    let deadline = Instant::now() + ASYNC_TASK_TIMEOUT;
-    let poll_interval = Duration::from_secs(4);
-
-    loop {
-        if Instant::now() >= deadline {
-            return Err(Error::new(ErrorDetails::InferenceServer {
-                message: format!(
-                    "Routerone async task {task_id} did not complete within {}s",
-                    ASYNC_TASK_TIMEOUT.as_secs()
-                ),
-                provider_type: PROVIDER_TYPE.to_string(),
-                raw_request: None,
-                raw_response: None,
-            }));
-        }
-
-        let response = http_client
-            .get(&url)
-            .bearer_auth(api_key)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| {
-                Error::new(ErrorDetails::InferenceClient {
-                    message: format!("Routerone poll request failed: {e}"),
-                    status_code: e.status(),
-                    provider_type: PROVIDER_TYPE.to_string(),
-                    raw_request: None,
-                    raw_response: None,
-                })
-            })?;
-
-        let status = response.status();
-        let body: Value = response.json().await.map_err(|e| {
-            Error::new(ErrorDetails::InferenceServer {
-                message: format!("Routerone poll response parse failed: {e}"),
-                provider_type: PROVIDER_TYPE.to_string(),
-                raw_request: None,
-                raw_response: None,
-            })
-        })?;
-
-        if !status.is_success() {
-            return Err(Error::new(ErrorDetails::InferenceServer {
-                message: format!("Routerone poll returned {status} for task {task_id}"),
-                provider_type: PROVIDER_TYPE.to_string(),
-                raw_request: None,
-                raw_response: Some(body.to_string()),
-            }));
-        }
-
-        match classify_poll(&body) {
-            PollOutcome::Done => return Ok(body),
-            PollOutcome::Failed(reason) => {
-                return Err(Error::new(ErrorDetails::InferenceServer {
-                    message: format!("Routerone generation failed: {reason}"),
-                    provider_type: PROVIDER_TYPE.to_string(),
-                    raw_request: None,
-                    raw_response: Some(body.to_string()),
-                }));
-            }
-            PollOutcome::Pending => {}
-        }
-
-        tokio::time::sleep(poll_interval).await;
-    }
-}
-
 /// The success body POSTed to RouterBase's media callback. `usage` rides at
 /// the top level and under `data` when the task reported one.
 fn media_callback_body(
@@ -620,6 +777,46 @@ async fn post_media_callback(
     }
 
     Ok(())
+}
+
+/// Tell RouterBase the task failed. RouterBase cleans the text (provider
+/// names, gateway wrappers) before showing it.
+pub(crate) async fn post_media_callback_failure(
+    http_client: &TensorzeroHttpClient,
+    callback_url: &str,
+    task_id: &str,
+    error_message: &str,
+) {
+    let body = media_callback_failure_body(task_id, error_message);
+    match http_client.post(callback_url).json(&body).send().await {
+        Ok(response) if response.status().is_success() => {}
+        Ok(response) => {
+            let status = response.status();
+            let raw = response.text().await.unwrap_or_default();
+            tracing::error!(
+                "RouterBase media failure-callback returned {status} for task {task_id}: {raw}"
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                "RouterBase media failure-callback request failed for task {task_id}: {e}"
+            );
+        }
+    }
+}
+
+fn media_callback_failure_body(task_id: &str, error_message: &str) -> Value {
+    json!({
+        "taskId": task_id,
+        "task_id": task_id,
+        "state": "fail",
+        "errorMessage": error_message,
+        "data": {
+            "taskId": task_id,
+            "task_id": task_id,
+            "failMsg": error_message,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1219,5 +1416,253 @@ mod routerone_provider_name_tests {
         }))
         .expect("`provider = \"routerone\"` must deserialize into the media proxy config");
         assert_eq!(cfg.path.as_ref(), "bytedance/seedance-2.0");
+    }
+}
+
+/// A local stand-in for a Seedance v3 tasks API and RouterBase's media
+/// callback, for the submit / poll / callback paths shared with Ark.
+#[cfg(test)]
+pub(crate) mod mock_tasks {
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use crate::utils::spawn_ignoring_shutdown;
+
+    #[derive(Clone)]
+    pub struct Upstream {
+        /// Status and body answered to every submission.
+        pub submit: Arc<Mutex<(u16, Value)>>,
+        /// Status and body answered to each poll in turn; the last one repeats.
+        pub polls: Arc<Mutex<VecDeque<(u16, Value)>>>,
+        pub submitted: Arc<Mutex<Vec<Value>>>,
+        pub callbacks: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl Upstream {
+        pub fn new(submit: (u16, Value), polls: Vec<(u16, Value)>) -> Self {
+            Self {
+                submit: Arc::new(Mutex::new(submit)),
+                polls: Arc::new(Mutex::new(polls.into())),
+                submitted: Arc::default(),
+                callbacks: Arc::default(),
+            }
+        }
+
+        pub fn accepting(task_id: &str, polls: Vec<(u16, Value)>) -> Self {
+            Self::new((200, json!({ "id": task_id, "status": "queued" })), polls)
+        }
+
+        pub fn callbacks(&self) -> Vec<Value> {
+            self.callbacks.lock().unwrap().clone()
+        }
+
+        /// Serve on a free local port and return its base URL.
+        pub async fn serve(&self) -> String {
+            let app = Router::new()
+                .route("/tasks", post(submit))
+                .route("/tasks/{id}", get(poll))
+                // Ark's path under its `api_base`.
+                .route("/contents/generations/tasks", post(submit))
+                .route("/contents/generations/tasks/{id}", get(poll))
+                .route("/callback", post(callback))
+                .with_state(self.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            spawn_ignoring_shutdown(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        }
+    }
+
+    fn reply((status, body): (u16, Value)) -> (StatusCode, Json<Value>) {
+        (StatusCode::from_u16(status).unwrap(), Json(body))
+    }
+
+    async fn submit(
+        State(up): State<Upstream>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        up.submitted.lock().unwrap().push(body);
+        reply(up.submit.lock().unwrap().clone())
+    }
+
+    async fn poll(
+        State(up): State<Upstream>,
+        Path(_id): Path<String>,
+    ) -> (StatusCode, Json<Value>) {
+        let mut polls = up.polls.lock().unwrap();
+        let next = if polls.len() > 1 {
+            polls.pop_front().unwrap()
+        } else {
+            polls.front().cloned().unwrap()
+        };
+        reply(next)
+    }
+
+    async fn callback(State(up): State<Upstream>, Json(body): Json<Value>) -> StatusCode {
+        up.callbacks.lock().unwrap().push(body);
+        StatusCode::OK
+    }
+}
+
+#[cfg(test)]
+mod seedance_task_tests {
+    use super::mock_tasks::Upstream;
+    use super::*;
+
+    fn succeeded() -> (u16, Value) {
+        (
+            200,
+            json!({
+                "id": "t1",
+                "status": "succeeded",
+                "content": { "video_url": "https://cdn.example/v.mp4" },
+                "usage": { "completion_tokens": 108900 },
+                "duration": 5
+            }),
+        )
+    }
+
+    fn failed(message: &str) -> (u16, Value) {
+        (
+            200,
+            json!({ "id": "t1", "status": "failed", "error": { "code": "InvalidParameter", "message": message } }),
+        )
+    }
+
+    async fn run(up: &Upstream, timeout: Duration) -> Result<String, Error> {
+        let base = up.serve().await;
+        let tasks = SeedanceTasks {
+            name: PROVIDER_NAME,
+            provider_type: PROVIDER_TYPE,
+            tasks_url: format!("{base}/tasks"),
+            api_key: "key",
+        };
+        let http = TensorzeroHttpClient::new_testing().unwrap();
+        run_task(
+            &tasks,
+            &http,
+            &format!("{base}/callback"),
+            &json!({ "model": "m" }),
+            timeout,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_delivers_its_video_and_usage() {
+        let up = Upstream::accepting("t1", vec![succeeded()]);
+        let task_id = run(&up, ASYNC_TASK_TIMEOUT)
+            .await
+            .expect("a finished task is Ok");
+        assert_eq!(task_id, "t1");
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks.len(), 1, "one success callback: {callbacks:?}");
+        assert_eq!(callbacks[0]["state"], "success");
+        assert_eq!(callbacks[0]["resultUrls"][0], "https://cdn.example/v.mp4");
+        assert_eq!(
+            callbacks[0]["usage"]["completion_tokens"], 108900,
+            "the billed tokens reach RouterBase"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_early_task_failure_is_an_error_so_the_fallback_can_run() {
+        let up = Upstream::accepting(
+            "t1",
+            vec![failed("The specified asset asset-1 is not found.")],
+        );
+        let err = run(&up, ASYNC_TASK_TIMEOUT)
+            .await
+            .expect_err("a failed task must be an error for `fallback_variants`");
+        assert!(
+            err.to_string().contains("asset asset-1 is not found"),
+            "the upstream reason survives: {err}"
+        );
+        assert!(
+            up.callbacks().is_empty(),
+            "no callback: the fallback variant (or RouterBase) handles it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_submission_is_an_error_with_the_raw_body() {
+        let up = Upstream::new(
+            (
+                400,
+                json!({ "error": { "code": "InvalidParameter", "message": "bad ratio" } }),
+            ),
+            vec![succeeded()],
+        );
+        let err = run(&up, ASYNC_TASK_TIMEOUT)
+            .await
+            .expect_err("a refused submission must be an error");
+        assert!(
+            err.to_string().contains(r#""code":"InvalidParameter""#),
+            "RouterBase classifies from the raw JSON, so it stays in the message: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_task_fails_through_the_callback_not_an_error() {
+        let up = Upstream::accepting(
+            "t1",
+            vec![(200, json!({ "id": "t1", "status": "running" }))],
+        );
+        let task_id = run(&up, Duration::ZERO)
+            .await
+            .expect("a task that may still run must not trigger the fallback");
+        assert_eq!(task_id, "t1");
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks.len(), 1, "one failure callback: {callbacks:?}");
+        assert_eq!(callbacks[0]["state"], "fail");
+        assert!(
+            callbacks[0]["data"]["failMsg"]
+                .as_str()
+                .unwrap()
+                .contains("did not complete within"),
+            "RouterBase maps this wording to a timeout: {callbacks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_status_read_is_retried() {
+        let up = Upstream::accepting(
+            "t1",
+            vec![(502, json!({ "error": "bad gateway" })), succeeded()],
+        );
+        run(&up, ASYNC_TASK_TIMEOUT)
+            .await
+            .expect("one bad read must not end the task");
+        assert_eq!(up.callbacks()[0]["state"], "success");
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_without_a_video_fails_through_the_callback() {
+        let up = Upstream::accepting(
+            "t1",
+            vec![(
+                200,
+                json!({ "id": "t1", "status": "succeeded", "content": {} }),
+            )],
+        );
+        run(&up, ASYNC_TASK_TIMEOUT)
+            .await
+            .expect("a finished (billed) task must not trigger the fallback");
+        assert_eq!(up.callbacks()[0]["state"], "fail");
+    }
+
+    #[test]
+    fn failure_callback_carries_the_reason_where_routerbase_reads_it() {
+        let body = media_callback_failure_body("t1", "boom");
+        assert_eq!(body["state"], "fail");
+        assert_eq!(body["data"]["failMsg"], "boom");
+        assert_eq!(body["task_id"], "t1");
     }
 }
