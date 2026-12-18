@@ -12,6 +12,13 @@
 //! RouterBase's media callback before returning, like Novita's synchronous
 //! image routes; RouterBase submits from a background worker, so the wait
 //! never sits behind a browser connection.
+//!
+//! Seedance video (the `seedance2_*` shapes) uses Ark's v3 tasks endpoint,
+//! `POST {api_base}/contents/generations/tasks`, the API Routerone relays: the
+//! same body ([`routerone::build_body`]) with Ark's own model id. The call
+//! returns the task id once Ark accepts it; the task is then polled and its
+//! video delivered to the media callback in the background. RouterBase uses
+//! these variants as the fallback for Routerone's Seedance.
 
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
@@ -25,6 +32,11 @@ use uuid::Uuid;
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{Error, ErrorDetails};
 use crate::http::TensorzeroHttpClient;
+use crate::providers::routerone::{
+    self, RouteroneRequestShape, SeedanceTasks, SubmitFailure, TaskFailure, deliver_result,
+    post_media_callback_failure,
+};
+use crate::utils::spawn_ignoring_shutdown;
 
 const PROVIDER_NAME: &str = "Ark";
 const PROVIDER_TYPE: &str = "ark";
@@ -37,6 +49,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// RouterBase's callback handler is idempotent.
 const CALLBACK_ATTEMPTS: u32 = 3;
 const CALLBACK_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Budget for one Seedance task. Ark runs as Routerone's fallback, which
+/// starts at most 15 minutes after the request did; 50 more keep the whole
+/// generation inside RouterBase's 70-minute claim.
+const VIDEO_TASK_TIMEOUT: Duration = Duration::from_secs(50 * 60);
 
 pub struct ArkProvider;
 
@@ -49,6 +65,11 @@ pub struct ArkMediaProxyConfig {
     pub path: Arc<str>,
     /// The region's Ark API base, e.g. `https://ark.ap-southeast.bytepluses.com/api/v3`.
     pub api_base: Arc<str>,
+    /// Seedance video: return the task id once Ark accepts the task and
+    /// finish it in the background, instead of holding the call open for the
+    /// whole render. Images are always synchronous.
+    #[serde(default)]
+    pub async_submission: bool,
     pub request_shape: ArkRequestShape,
 }
 
@@ -68,6 +89,29 @@ pub enum ArkRequestShape {
     /// the text it carries; the prompt is then optional.
     #[serde(rename = "seedream_edit")]
     SeedreamEdit,
+    /// Seedance text-to-video on the v3 tasks endpoint (Routerone's shape).
+    #[serde(rename = "seedance2_text_to_video")]
+    Seedance2TextToVideo,
+    /// Seedance image-to-video: a first frame, optionally a last frame.
+    #[serde(rename = "seedance2_image_to_video")]
+    Seedance2ImageToVideo,
+    /// Seedance reference-to-video: reference images, videos and audio.
+    #[serde(rename = "seedance2_reference_to_video")]
+    Seedance2ReferenceToVideo,
+}
+
+impl ArkRequestShape {
+    /// The Seedance body shape, for the video shapes.
+    fn seedance(&self) -> Option<RouteroneRequestShape> {
+        match self {
+            Self::Seedance2TextToVideo => Some(RouteroneRequestShape::Seedance2TextToVideo),
+            Self::Seedance2ImageToVideo => Some(RouteroneRequestShape::Seedance2ImageToVideo),
+            Self::Seedance2ReferenceToVideo => {
+                Some(RouteroneRequestShape::Seedance2ReferenceToVideo)
+            }
+            Self::SeedreamTextToImage | Self::SeedreamEdit => None,
+        }
+    }
 }
 
 impl ArkProvider {
@@ -84,6 +128,9 @@ impl ArkProvider {
             })
         })?;
         let api_key = get_api_key(dynamic_api_keys)?;
+        if let Some(shape) = proxy.request_shape.seedance() {
+            return infer_seedance(proxy, &shape, callback_url, input, http_client, &api_key).await;
+        }
         let body = build_body(&proxy.request_shape, &proxy.path, input)?;
         let raw_request = serde_json::to_string(&body).unwrap_or_default();
         let url = format!(
@@ -185,6 +232,77 @@ impl ArkProvider {
     }
 }
 
+/// Submit a Seedance task to Ark and finish it: poll until it ends, then send
+/// the video (or the failure) to RouterBase's media callback. With
+/// `async_submission` the task id is returned as soon as Ark accepts the task.
+async fn infer_seedance(
+    proxy: &ArkMediaProxyConfig,
+    shape: &RouteroneRequestShape,
+    callback_url: &str,
+    input: &Value,
+    http_client: &TensorzeroHttpClient,
+    api_key: &SecretString,
+) -> Result<String, Error> {
+    let body = routerone::build_body(shape, &proxy.path, input)?;
+    let tasks_url = format!(
+        "{}/contents/generations/tasks",
+        proxy.api_base.trim_end_matches('/')
+    );
+    let tasks = SeedanceTasks {
+        name: PROVIDER_NAME,
+        provider_type: PROVIDER_TYPE,
+        tasks_url: tasks_url.clone(),
+        api_key: api_key.expose_secret(),
+    };
+    let task_id = match tasks.submit(http_client, &body).await {
+        Ok(task_id) => task_id,
+        Err(SubmitFailure::Refused(error)) => return Err(error),
+        // Ark is the last upstream tried, so nothing resubmits after this.
+        Err(SubmitFailure::Unknown(reason)) => {
+            return Err(Error::new(ErrorDetails::InferenceServer {
+                message: reason,
+                provider_type: PROVIDER_TYPE.to_string(),
+                raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
+                raw_response: None,
+            }));
+        }
+    };
+
+    let http_client_bg = http_client.clone();
+    let api_key_bg = api_key.expose_secret().to_string();
+    let callback_url_bg = callback_url.to_string();
+    let task_id_bg = task_id.clone();
+    let finish = async move {
+        let tasks = SeedanceTasks {
+            name: PROVIDER_NAME,
+            provider_type: PROVIDER_TYPE,
+            tasks_url,
+            api_key: &api_key_bg,
+        };
+        let failure = match tasks
+            .wait(&http_client_bg, &task_id_bg, VIDEO_TASK_TIMEOUT)
+            .await
+        {
+            Ok(result) => {
+                deliver_result(&http_client_bg, &callback_url_bg, &task_id_bg, &result).await;
+                return;
+            }
+            Err(TaskFailure::Failed(reason)) => {
+                format!("{PROVIDER_NAME} generation failed: {reason}")
+            }
+            Err(TaskFailure::Unknown(reason)) => reason,
+        };
+        tracing::error!("{PROVIDER_NAME} task {task_id_bg}: {failure}");
+        post_media_callback_failure(&http_client_bg, &callback_url_bg, &task_id_bg, &failure).await;
+    };
+    if proxy.async_submission {
+        spawn_ignoring_shutdown(finish);
+    } else {
+        finish.await;
+    }
+    Ok(task_id)
+}
+
 fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, Error> {
     if let Some(key) = dynamic_api_keys.get(API_KEY_ENV) {
         return Ok(SecretString::from(key.expose_secret().to_string()));
@@ -282,6 +400,13 @@ fn build_body(shape: &ArkRequestShape, model: &str, input: &Value) -> Result<Val
         // Ark serves both modes from one model: optional reference images
         // turn a text-to-image call into image-to-image / multi-image fusion.
         // Without them the body is unchanged.
+        ArkRequestShape::Seedance2TextToVideo
+        | ArkRequestShape::Seedance2ImageToVideo
+        | ArkRequestShape::Seedance2ReferenceToVideo => {
+            return Err(Error::new(ErrorDetails::InvalidRequest {
+                message: "Seedance shapes are sent to the video tasks endpoint".to_string(),
+            }));
+        }
         ArkRequestShape::SeedreamTextToImage => {
             if !images.is_empty() {
                 body.insert("image".into(), Value::Array(images));
@@ -843,6 +968,18 @@ mod tests {
                 ArkRequestShape::SeedreamTextToImage,
             ),
             ("seedream_edit", ArkRequestShape::SeedreamEdit),
+            (
+                "seedance2_text_to_video",
+                ArkRequestShape::Seedance2TextToVideo,
+            ),
+            (
+                "seedance2_image_to_video",
+                ArkRequestShape::Seedance2ImageToVideo,
+            ),
+            (
+                "seedance2_reference_to_video",
+                ArkRequestShape::Seedance2ReferenceToVideo,
+            ),
         ] {
             let proxy: ArkMediaProxyConfig = serde_json::from_value(json!({
                 "path": "doubao-seedream-5-5-261028",
@@ -855,5 +992,153 @@ mod tests {
                 "`{name}` is the shape RouterBase renders"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod seedance_tests {
+    use super::*;
+    use crate::providers::routerone::mock_tasks::Upstream;
+
+    fn proxy(api_base: &str, async_submission: bool) -> ArkMediaProxyConfig {
+        ArkMediaProxyConfig {
+            path: "dreamina-seedance-2-5-260628".into(),
+            api_base: api_base.into(),
+            async_submission,
+            request_shape: ArkRequestShape::Seedance2ImageToVideo,
+        }
+    }
+
+    fn input() -> Value {
+        json!({
+            "prompt": "the cat turns its head",
+            "image_urls": ["https://example.com/cat.png"],
+            "resolution": "720p",
+            "duration": "5",
+            "generate_audio": true
+        })
+    }
+
+    async fn submit(up: &Upstream, async_submission: bool) -> Result<String, Error> {
+        let base = up.serve().await;
+        let http = TensorzeroHttpClient::new_testing().unwrap();
+        infer_seedance(
+            &proxy(&base, async_submission),
+            &RouteroneRequestShape::Seedance2ImageToVideo,
+            &format!("{base}/callback"),
+            &input(),
+            &http,
+            &SecretString::from("key".to_string()),
+        )
+        .await
+    }
+
+    #[test]
+    fn video_shapes_map_to_the_seedance_body_and_images_do_not() {
+        assert!(ArkRequestShape::Seedance2ImageToVideo.seedance().is_some());
+        assert!(
+            ArkRequestShape::SeedreamEdit.seedance().is_none(),
+            "Seedream stays on the images endpoint"
+        );
+    }
+
+    #[test]
+    fn async_submission_defaults_off_for_image_variants() {
+        let proxy: ArkMediaProxyConfig = serde_json::from_value(json!({
+            "path": "seedream-4-5-251128",
+            "api_base": "https://ark.ap-southeast.bytepluses.com/api/v3",
+            "request_shape": "seedream_text_to_image",
+        }))
+        .unwrap();
+        assert!(
+            !proxy.async_submission,
+            "rendered image variants omit the field"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_sends_ark_its_own_model_and_delivers_the_video() {
+        let up = Upstream::accepting(
+            "cgt-1",
+            vec![(
+                200,
+                json!({
+                    "id": "cgt-1",
+                    "status": "succeeded",
+                    "content": { "video_url": "https://ark.example/v.mp4" },
+                    "usage": { "completion_tokens": 108900 }
+                }),
+            )],
+        );
+        let task_id = submit(&up, false).await.expect("Ark accepted the task");
+        assert_eq!(task_id, "cgt-1");
+        let sent = up.submitted.lock().unwrap()[0].clone();
+        assert_eq!(
+            sent["model"], "dreamina-seedance-2-5-260628",
+            "Ark gets its own model id, not Routerone's"
+        );
+        assert_eq!(sent["content"][1]["role"], "first_frame");
+        assert_eq!(sent["duration"], 5);
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks[0]["state"], "success");
+        assert_eq!(callbacks[0]["usage"]["completion_tokens"], 108900);
+    }
+
+    #[tokio::test]
+    async fn async_submission_returns_before_the_task_finishes() {
+        let up = Upstream::accepting(
+            "cgt-2",
+            vec![(200, json!({ "id": "cgt-2", "status": "running" }))],
+        );
+        let task_id = submit(&up, true).await.expect("Ark accepted the task");
+        assert_eq!(task_id, "cgt-2");
+        assert!(
+            up.callbacks().is_empty(),
+            "the task is still running in the background"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_task_reaches_routerbase_through_the_failure_callback() {
+        let up = Upstream::accepting(
+            "cgt-3",
+            vec![(
+                200,
+                json!({
+                    "id": "cgt-3",
+                    "status": "failed",
+                    "error": { "code": "InputImageSensitiveContentDetected", "message": "The input image may contain a real person." }
+                }),
+            )],
+        );
+        submit(&up, false).await.expect("the task was accepted");
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks[0]["state"], "fail");
+        assert!(
+            callbacks[0]["data"]["failMsg"]
+                .as_str()
+                .unwrap()
+                .contains("may contain a real person"),
+            "Ark's reason reaches the caller: {callbacks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_submission_is_an_error() {
+        let up = Upstream::new(
+            (
+                400,
+                json!({ "error": { "code": "InvalidParameter", "message": "duration 99 is not valid" } }),
+            ),
+            vec![],
+        );
+        let err = submit(&up, true)
+            .await
+            .expect_err("a refused submission is an error");
+        assert!(
+            err.to_string().contains("duration 99 is not valid"),
+            "{err}"
+        );
+        assert!(up.callbacks().is_empty());
     }
 }
