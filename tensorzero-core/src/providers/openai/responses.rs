@@ -1462,9 +1462,28 @@ pub(super) fn openai_responses_to_tensorzero_chunk(
                 )
             });
 
-            // The incomplete_details field indicates if response was cut short
-            let finish_reason = if response.get("incomplete_details").is_some() {
+            // The incomplete_details field indicates if response was cut short.
+            // OpenAI-compatible upstreams send it as `null` on a completed
+            // response, which is not a cut-off. A response that ends with a
+            // function call finished to call the tool.
+            let finish_reason = if response
+                .get("incomplete_details")
+                .is_some_and(|v| !v.is_null())
+            {
                 Some(FinishReason::Length)
+            } else if response
+                .get("output")
+                .and_then(|o| o.as_array())
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        matches!(
+                            item.get("type").and_then(|t| t.as_str()),
+                            Some("function_call" | "custom_tool_call")
+                        )
+                    })
+                })
+            {
+                Some(FinishReason::ToolCall)
             } else {
                 Some(FinishReason::Stop)
             };
@@ -2520,6 +2539,56 @@ mod tests {
             "expected raw_usage to include provider raw_usage entries"
         );
         assert_eq!(result.finish_reason, Some(FinishReason::Stop));
+    }
+
+    #[test]
+    fn test_response_completed_null_incomplete_details_and_tool_calls() {
+        let finish_of = |response: serde_json::Value| {
+            let mut tool_id = None;
+            let mut tool_name = None;
+            openai_responses_to_tensorzero_chunk(
+                "raw_json".to_string(),
+                OpenAIResponsesStreamEvent::ResponseCompleted { response },
+                Duration::from_millis(100),
+                &mut tool_id,
+                &mut tool_name,
+                false,
+                "test_model",
+                "test_provider",
+                "",
+                Uuid::now_v7(),
+                PROVIDER_TYPE,
+            )
+            .unwrap()
+            .unwrap()
+            .finish_reason
+        };
+        assert_eq!(
+            finish_of(serde_json::json!({
+                "status": "completed",
+                "incomplete_details": null,
+                "output": [{"type": "message", "content": []}]
+            })),
+            Some(FinishReason::Stop),
+            "a `null` `incomplete_details` is a completed response, not a cut-off"
+        );
+        assert_eq!(
+            finish_of(serde_json::json!({
+                "status": "completed",
+                "incomplete_details": null,
+                "output": [{"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}]
+            })),
+            Some(FinishReason::ToolCall),
+            "a response that ends with a function call finished to call the tool"
+        );
+        assert_eq!(
+            finish_of(serde_json::json!({
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"}
+            })),
+            Some(FinishReason::Length),
+            "a real `incomplete_details` is still a length cut-off"
+        );
     }
 
     #[test]
