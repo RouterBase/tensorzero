@@ -1,4 +1,15 @@
-//! Sand AI MAGI-2 video generation through xiaosuai (Cloudsway / FUMO Lab).
+//! Sand AI MAGI-2 and ByteDance Seedance 2.x video through xiaosuai
+//! (Cloudsway / FUMO Lab).
+//!
+//! Seedance shapes (`seedance2_*`) use the host's Ark-compatible v3 tasks API,
+//! `POST {base}/api/v3/contents/generations/tasks` and `GET .../{id}`, with
+//! the same body as Ark and Routerone (`routerone::build_body`) and the
+//! upstream model in `proxy.path` (`seedance-2.5`, `seedance-2.0`,
+//! `seedance-2.0-fast`). It relays Volcengine Ark. Only a refused submission
+//! is an error, so the function's next upstream takes the request; see
+//! `routerone::submit_seedance_task`.
+//!
+//! MAGI-2:
 //!
 //! `proxy.provider = "xiaosuai"` media variants speak the reseller's V0 task
 //! protocol:
@@ -40,6 +51,7 @@ use url::Url;
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{Error, ErrorDetails};
 use crate::http::TensorzeroHttpClient;
+use crate::providers::routerone::{self, RouteroneRequestShape};
 use crate::utils::spawn_ignoring_shutdown;
 
 const PROVIDER_NAME: &str = "xiaosuai";
@@ -47,6 +59,12 @@ const PROVIDER_TYPE: &str = "xiaosuai";
 const API_KEY_ENV: &str = "XIAOSU_API_KEY";
 const DEFAULT_API_BASE: &str = "https://model-api-m2.xiaosuai.com";
 const TASKS_PATH: &str = "api/v0/tasks";
+/// Seedance is served on the same host through an Ark-compatible v3 tasks API
+/// (`POST` to create, `GET {path}/{id}` to read), relaying Volcengine Ark.
+const SEEDANCE_TASKS_PATH: &str = "api/v3/contents/generations/tasks";
+/// Wall-clock budget for a Seedance task once accepted. Kept inside
+/// RouterBase's 70-minute claim on the generation, like Ark's.
+const SEEDANCE_TASK_TIMEOUT: Duration = Duration::from_secs(50 * 60);
 /// Bounds one HTTP round-trip (the submit), not the whole render.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 /// Bounds one status read.
@@ -102,6 +120,26 @@ pub enum XiaosuaiRequestShape {
     MagiImageToVideo,
     /// MAGI-2 reference-to-video: reference images / videos / audio.
     MagiReferenceToVideo,
+    /// Seedance 2.x text-to-video on the Ark-compatible v3 tasks API.
+    Seedance2TextToVideo,
+    /// Seedance 2.x image-to-video (first / last frame).
+    Seedance2ImageToVideo,
+    /// Seedance 2.x reference-to-video (reference images / videos / audio).
+    Seedance2ReferenceToVideo,
+}
+
+impl XiaosuaiRequestShape {
+    /// The Seedance body these shapes send; `None` for MAGI-2.
+    fn seedance(self) -> Option<RouteroneRequestShape> {
+        match self {
+            Self::Seedance2TextToVideo => Some(RouteroneRequestShape::Seedance2TextToVideo),
+            Self::Seedance2ImageToVideo => Some(RouteroneRequestShape::Seedance2ImageToVideo),
+            Self::Seedance2ReferenceToVideo => {
+                Some(RouteroneRequestShape::Seedance2ReferenceToVideo)
+            }
+            Self::MagiTextToVideo | Self::MagiImageToVideo | Self::MagiReferenceToVideo => None,
+        }
+    }
 }
 
 impl XiaosuaiProvider {
@@ -122,6 +160,21 @@ impl XiaosuaiProvider {
             .unwrap_or(API_KEY_ENV);
         let api_key = get_api_key(dynamic_api_keys, key_env)?;
         let base = api_base(proxy.api_base.as_deref());
+        if let Some(shape) = proxy.request_shape.seedance() {
+            let body = routerone::build_body(&shape, &proxy.path, input)?;
+            return routerone::submit_seedance_task(
+                PROVIDER_NAME,
+                PROVIDER_TYPE,
+                seedance_tasks_url(&base),
+                api_key.expose_secret().to_string(),
+                http_client,
+                callback_url,
+                &body,
+                SEEDANCE_TASK_TIMEOUT,
+                proxy.async_submission,
+            )
+            .await;
+        }
         let body = build_body(proxy.request_shape, &proxy.path, input)?;
         let raw_request = serde_json::to_string(&body).unwrap_or_default();
 
@@ -274,6 +327,11 @@ fn task_url(base: &str, task_id: &str) -> String {
     format!("{base}/{TASKS_PATH}/{task_id}")
 }
 
+/// Seedance's create endpoint; a task is read at `{this}/{id}`.
+fn seedance_tasks_url(base: &str) -> String {
+    format!("{base}/{SEEDANCE_TASKS_PATH}")
+}
+
 /// The image-to-video end frame, under any of the names RouterBase schemas
 /// use for it.
 fn last_frame(input: &Value) -> Option<&str> {
@@ -300,6 +358,13 @@ fn build_body(shape: XiaosuaiRequestShape, model: &str, input: &Value) -> Result
     let prompt = str_field(input, "prompt").ok_or_else(|| invalid("MAGI-2 requires a prompt"))?;
     let mut content: Vec<Value> = vec![json!({ "type": "text", "text": prompt })];
     match shape {
+        XiaosuaiRequestShape::Seedance2TextToVideo
+        | XiaosuaiRequestShape::Seedance2ImageToVideo
+        | XiaosuaiRequestShape::Seedance2ReferenceToVideo => {
+            return Err(invalid(
+                "Seedance shapes use the v3 tasks API, not MAGI-2's",
+            ));
+        }
         XiaosuaiRequestShape::MagiTextToVideo => {}
         XiaosuaiRequestShape::MagiImageToVideo => {
             let first = url_list(input, "image_urls")
@@ -962,5 +1027,176 @@ mod tests {
             .unwrap();
             assert_eq!(proxy.request_shape, shape, "{name} must deserialize");
         }
+    }
+}
+
+#[cfg(test)]
+mod seedance_tests {
+    use super::*;
+    use crate::providers::routerone::mock_tasks::Upstream;
+
+    fn proxy(api_base: &str, async_submission: bool) -> XiaosuaiMediaProxyConfig {
+        XiaosuaiMediaProxyConfig {
+            path: "seedance-2.5".into(),
+            api_base: Some(api_base.to_string()),
+            api_key_env: Some("XIAOSU_SEEDANCE_TEST_KEY".to_string()),
+            async_submission,
+            request_shape: XiaosuaiRequestShape::Seedance2ImageToVideo,
+        }
+    }
+
+    async fn submit(up: &Upstream, async_submission: bool) -> Result<String, Error> {
+        let base = up.serve().await;
+        let http = TensorzeroHttpClient::new_testing().unwrap();
+        let mut credentials = InferenceCredentials::new();
+        credentials.insert(
+            "XIAOSU_SEEDANCE_TEST_KEY".to_string(),
+            SecretString::from("key".to_string()),
+        );
+        XiaosuaiProvider::infer_media_proxy(
+            &proxy(&base, async_submission),
+            Some(&format!("{base}/callback")),
+            &json!({
+                "prompt": "the cat turns its head",
+                "image_urls": ["https://example.com/cat.png"],
+                "resolution": "480p",
+                "duration": "5",
+                "ratio": "adaptive",
+            }),
+            &http,
+            &credentials,
+        )
+        .await
+    }
+
+    #[test]
+    fn seedance_shapes_deserialize_and_map_to_the_seedance_body() {
+        for name in [
+            "seedance2_text_to_video",
+            "seedance2_image_to_video",
+            "seedance2_reference_to_video",
+        ] {
+            let proxy: XiaosuaiMediaProxyConfig = serde_json::from_value(json!({
+                "path": "seedance-2.5", "async_submission": true, "request_shape": name,
+            }))
+            .unwrap();
+            assert!(
+                proxy.request_shape.seedance().is_some(),
+                "{name} must take the Seedance path"
+            );
+        }
+        assert!(
+            XiaosuaiRequestShape::MagiTextToVideo.seedance().is_none(),
+            "MAGI-2 stays on the V0 protocol"
+        );
+        assert_eq!(
+            seedance_tasks_url("https://model-api-m2.xiaosuai.com"),
+            "https://model-api-m2.xiaosuai.com/api/v3/contents/generations/tasks"
+        );
+    }
+
+    #[test]
+    fn the_magi_body_builder_refuses_seedance_shapes() {
+        let err = build_body(
+            XiaosuaiRequestShape::Seedance2TextToVideo,
+            "seedance-2.5",
+            &json!({ "prompt": "a cat" }),
+        )
+        .expect_err("Seedance never goes through the MAGI-2 body");
+        assert!(err.to_string().contains("v3 tasks API"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_seedance_task_sends_xiaosu_its_model_and_delivers_the_video() {
+        let up = Upstream::accepting(
+            "cgt-x1",
+            vec![(
+                200,
+                json!({
+                    "id": "cgt-x1",
+                    "status": "succeeded",
+                    "content": { "video_url": "https://files.example/v.mp4" },
+                    "usage": { "completion_tokens": 48600 }
+                }),
+            )],
+        );
+        let task_id = submit(&up, false).await.expect("Xiaosu accepted the task");
+        assert_eq!(task_id, "cgt-x1");
+        let sent = up.submitted.lock().unwrap()[0].clone();
+        assert_eq!(
+            sent["model"], "seedance-2.5",
+            "Xiaosu gets its own model id"
+        );
+        assert_eq!(sent["content"][1]["role"], "first_frame");
+        assert_eq!(
+            sent["content"][1]["image_url"]["url"], "https://example.com/cat.png",
+            "the image goes as a plain URL"
+        );
+        assert_eq!(sent["resolution"], "480p");
+        assert_eq!(sent["duration"], 5);
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks[0]["state"], "success");
+        assert_eq!(callbacks[0]["usage"]["completion_tokens"], 48600);
+    }
+
+    #[tokio::test]
+    async fn background_submission_returns_before_the_task_finishes() {
+        let up = Upstream::accepting(
+            "cgt-x2",
+            vec![(200, json!({ "id": "cgt-x2", "status": "running" }))],
+        );
+        let task_id = submit(&up, true).await.expect("Xiaosu accepted the task");
+        assert_eq!(task_id, "cgt-x2");
+        assert!(
+            up.callbacks().is_empty(),
+            "the task is still running in the background"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_submission_is_an_error_so_the_next_upstream_runs() {
+        let up = Upstream::new(
+            (
+                401,
+                json!({ "error": { "message": "api key is error", "type": "invalid_authentication", "code": "401" } }),
+            ),
+            vec![],
+        );
+        let err = submit(&up, true)
+            .await
+            .expect_err("a refused submission must be an error");
+        assert!(err.to_string().contains("api key is error"), "{err}");
+        assert!(
+            up.callbacks().is_empty(),
+            "no callback: the fallback variant reports the outcome"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_seedance_task_reaches_routerbase_through_the_failure_callback() {
+        let up = Upstream::accepting(
+            "cgt-x3",
+            vec![(
+                200,
+                json!({
+                    "id": "cgt-x3",
+                    "status": "failed",
+                    "error": { "code": "InputImageSensitiveContentDetected", "message": "The input image may contain a real person." }
+                }),
+            )],
+        );
+        let task_id = submit(&up, false)
+            .await
+            .expect("an accepted task is not an error");
+        assert_eq!(task_id, "cgt-x3");
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks[0]["state"], "fail");
+        assert!(
+            callbacks[0]["data"]["failMsg"]
+                .as_str()
+                .unwrap()
+                .contains("may contain a real person"),
+            "the upstream reason reaches the caller: {callbacks:?}"
+        );
     }
 }

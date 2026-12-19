@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{Error, ErrorDetails};
 use crate::http::TensorzeroHttpClient;
+use crate::utils::spawn_ignoring_shutdown;
 
 const PROVIDER_NAME: &str = "Routerone";
 const PROVIDER_TYPE: &str = "routerone";
@@ -398,6 +399,74 @@ pub(crate) async fn deliver_result(
             }
         }
     }
+}
+
+/// Submit a Seedance task to a direct upstream (Ark, Xiaosu) and finish it:
+/// poll until it ends, then send the video, or the failure, to RouterBase's
+/// media callback. With `background` the task id is returned as soon as the
+/// upstream accepts the task.
+///
+/// Only a refused submission is an error, so only then does the function's
+/// `fallback_variants` try the next upstream: no task exists and nothing is
+/// billed. A submission without an answer may have created a task, so it is
+/// reported through the failure callback and returns `Ok`; resubmitting it
+/// elsewhere could pay twice.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn submit_seedance_task(
+    name: &'static str,
+    provider_type: &'static str,
+    tasks_url: String,
+    api_key: String,
+    http_client: &TensorzeroHttpClient,
+    callback_url: &str,
+    body: &Value,
+    timeout: Duration,
+    background: bool,
+) -> Result<String, Error> {
+    let tasks = SeedanceTasks {
+        name,
+        provider_type,
+        tasks_url: tasks_url.clone(),
+        api_key: &api_key,
+    };
+    let task_id = match tasks.submit(http_client, body).await {
+        Ok(task_id) => task_id,
+        Err(SubmitFailure::Refused(error)) => return Err(error),
+        Err(SubmitFailure::Unknown(reason)) => {
+            let task_id = format!("{provider_type}-unconfirmed-{}", Uuid::now_v7());
+            tracing::error!("{name} submission {task_id} has no answer: {reason}");
+            post_media_callback_failure(http_client, callback_url, &task_id, OUTCOME_UNKNOWN).await;
+            return Ok(task_id);
+        }
+    };
+
+    let http_client_bg = http_client.clone();
+    let callback_url_bg = callback_url.to_string();
+    let task_id_bg = task_id.clone();
+    let finish = async move {
+        let tasks = SeedanceTasks {
+            name,
+            provider_type,
+            tasks_url,
+            api_key: &api_key,
+        };
+        let failure = match tasks.wait(&http_client_bg, &task_id_bg, timeout).await {
+            Ok(result) => {
+                deliver_result(&http_client_bg, &callback_url_bg, &task_id_bg, &result).await;
+                return;
+            }
+            Err(TaskFailure::Failed(reason)) => format!("{name} generation failed: {reason}"),
+            Err(TaskFailure::Unknown(reason)) => reason,
+        };
+        tracing::error!("{name} task {task_id_bg}: {failure}");
+        post_media_callback_failure(&http_client_bg, &callback_url_bg, &task_id_bg, &failure).await;
+    };
+    if background {
+        spawn_ignoring_shutdown(finish);
+    } else {
+        finish.await;
+    }
+    Ok(task_id)
 }
 
 fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, Error> {
@@ -1469,6 +1538,9 @@ pub(crate) mod mock_tasks {
                 // Ark's path under its `api_base`.
                 .route("/contents/generations/tasks", post(submit))
                 .route("/contents/generations/tasks/{id}", get(poll))
+                // Xiaosu's, under its host.
+                .route("/api/v3/contents/generations/tasks", post(submit))
+                .route("/api/v3/contents/generations/tasks/{id}", get(poll))
                 .route("/callback", post(callback))
                 .with_state(self.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

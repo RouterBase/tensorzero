@@ -32,11 +32,7 @@ use uuid::Uuid;
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{Error, ErrorDetails};
 use crate::http::TensorzeroHttpClient;
-use crate::providers::routerone::{
-    self, RouteroneRequestShape, SeedanceTasks, SubmitFailure, TaskFailure, deliver_result,
-    post_media_callback_failure,
-};
-use crate::utils::spawn_ignoring_shutdown;
+use crate::providers::routerone::{self, RouteroneRequestShape};
 
 const PROVIDER_NAME: &str = "Ark";
 const PROVIDER_TYPE: &str = "ark";
@@ -232,9 +228,9 @@ impl ArkProvider {
     }
 }
 
-/// Submit a Seedance task to Ark and finish it: poll until it ends, then send
-/// the video (or the failure) to RouterBase's media callback. With
-/// `async_submission` the task id is returned as soon as Ark accepts the task.
+/// Submit a Seedance task to Ark and finish it (see
+/// [`routerone::submit_seedance_task`]: only a refused submission is an error,
+/// which lets the function's next upstream take the request).
 async fn infer_seedance(
     proxy: &ArkMediaProxyConfig,
     shape: &RouteroneRequestShape,
@@ -248,59 +244,18 @@ async fn infer_seedance(
         "{}/contents/generations/tasks",
         proxy.api_base.trim_end_matches('/')
     );
-    let tasks = SeedanceTasks {
-        name: PROVIDER_NAME,
-        provider_type: PROVIDER_TYPE,
-        tasks_url: tasks_url.clone(),
-        api_key: api_key.expose_secret(),
-    };
-    let task_id = match tasks.submit(http_client, &body).await {
-        Ok(task_id) => task_id,
-        Err(SubmitFailure::Refused(error)) => return Err(error),
-        // Ark is the last upstream tried, so nothing resubmits after this.
-        Err(SubmitFailure::Unknown(reason)) => {
-            return Err(Error::new(ErrorDetails::InferenceServer {
-                message: reason,
-                provider_type: PROVIDER_TYPE.to_string(),
-                raw_request: Some(serde_json::to_string(&body).unwrap_or_default()),
-                raw_response: None,
-            }));
-        }
-    };
-
-    let http_client_bg = http_client.clone();
-    let api_key_bg = api_key.expose_secret().to_string();
-    let callback_url_bg = callback_url.to_string();
-    let task_id_bg = task_id.clone();
-    let finish = async move {
-        let tasks = SeedanceTasks {
-            name: PROVIDER_NAME,
-            provider_type: PROVIDER_TYPE,
-            tasks_url,
-            api_key: &api_key_bg,
-        };
-        let failure = match tasks
-            .wait(&http_client_bg, &task_id_bg, VIDEO_TASK_TIMEOUT)
-            .await
-        {
-            Ok(result) => {
-                deliver_result(&http_client_bg, &callback_url_bg, &task_id_bg, &result).await;
-                return;
-            }
-            Err(TaskFailure::Failed(reason)) => {
-                format!("{PROVIDER_NAME} generation failed: {reason}")
-            }
-            Err(TaskFailure::Unknown(reason)) => reason,
-        };
-        tracing::error!("{PROVIDER_NAME} task {task_id_bg}: {failure}");
-        post_media_callback_failure(&http_client_bg, &callback_url_bg, &task_id_bg, &failure).await;
-    };
-    if proxy.async_submission {
-        spawn_ignoring_shutdown(finish);
-    } else {
-        finish.await;
-    }
-    Ok(task_id)
+    routerone::submit_seedance_task(
+        PROVIDER_NAME,
+        PROVIDER_TYPE,
+        tasks_url,
+        api_key.expose_secret().to_string(),
+        http_client,
+        callback_url,
+        &body,
+        VIDEO_TASK_TIMEOUT,
+        proxy.async_submission,
+    )
+    .await
 }
 
 fn get_api_key(dynamic_api_keys: &InferenceCredentials) -> Result<SecretString, Error> {
