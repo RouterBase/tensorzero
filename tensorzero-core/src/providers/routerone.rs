@@ -202,8 +202,9 @@ pub(crate) enum SubmitFailure {
     /// The upstream answered with a refusal, or the request never left: no
     /// task exists.
     Refused(Error),
-    /// No answer (the request timed out or the connection dropped after it
-    /// was sent): a task may exist.
+    /// No usable answer: the request timed out or the connection dropped
+    /// after it was sent, or the upstream accepted it (2xx) but its reply
+    /// could not be read or named no task id. A task may exist.
     Unknown(String),
 }
 
@@ -259,41 +260,35 @@ impl SeedanceTasks<'_> {
         };
 
         let status = response.status();
+        // A 2xx means the upstream accepted the task: from here on, a reply we
+        // cannot read is an unknown outcome, never a refusal, or the next
+        // upstream would render (and bill) the same video again.
+        if status.is_success() {
+            let raw = response.text().await.map_err(|e| {
+                SubmitFailure::Unknown(format!(
+                    "{} accepted the task ({status}) but its reply could not be read: {e}",
+                    self.name
+                ))
+            })?;
+            return submitted_task_id(&raw).ok_or_else(|| {
+                SubmitFailure::Unknown(format!(
+                    "{} accepted the task ({status}) but named no task id: {}",
+                    self.name,
+                    raw.chars().take(300).collect::<String>()
+                ))
+            });
+        }
         let raw = response.text().await.unwrap_or_default();
-        let refused = |message: String, raw: String| {
-            SubmitFailure::Refused(Error::new(ErrorDetails::InferenceServer {
-                message,
-                provider_type: self.provider_type.to_string(),
-                raw_request: Some(raw_request.clone()),
-                raw_response: Some(raw),
-            }))
-        };
         // The raw body stays in the message: RouterBase classifies the
         // upstream error (moderation, invalid input) from its JSON.
-        if !status.is_success() {
-            return Err(refused(
-                format!("{} returned {status}: {raw}", self.name),
-                raw,
-            ));
-        }
-        let raw_json: Value = serde_json::from_str(&raw).map_err(|e| {
-            refused(
-                format!("Failed to parse {} response: {e}", self.name),
-                raw.clone(),
-            )
-        })?;
-        // Submit returns `{ id, ... }` (Routerone also sends `task_id`).
-        raw_json
-            .get("task_id")
-            .or_else(|| raw_json.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                refused(
-                    format!("{} submit response missing task_id/id", self.name),
-                    raw.clone(),
-                )
-            })
+        Err(SubmitFailure::Refused(Error::new(
+            ErrorDetails::InferenceServer {
+                message: format!("{} returned {status}: {raw}", self.name),
+                provider_type: self.provider_type.to_string(),
+                raw_request: Some(raw_request),
+                raw_response: Some(raw),
+            },
+        )))
     }
 
     /// Poll until the task finishes or `timeout` passes. Failed reads are
@@ -399,6 +394,17 @@ pub(crate) async fn deliver_result(
             }
         }
     }
+}
+
+/// The task id in a submit reply: `{ id, ... }` (Routerone also sends
+/// `task_id`).
+fn submitted_task_id(raw: &str) -> Option<String> {
+    let json: Value = serde_json::from_str(raw).ok()?;
+    json.get("task_id")
+        .or_else(|| json.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 /// Submit a Seedance task to a direct upstream (Ark, Xiaosu) and finish it:
@@ -1587,6 +1593,7 @@ pub(crate) mod mock_tasks {
 mod seedance_task_tests {
     use super::mock_tasks::Upstream;
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     fn succeeded() -> (u16, Value) {
         (
@@ -1728,6 +1735,75 @@ mod seedance_task_tests {
             .await
             .expect("a finished (billed) task must not trigger the fallback");
         assert_eq!(up.callbacks()[0]["state"], "fail");
+    }
+
+    /// `submit_seedance_task` as Ark and Xiaosu call it, in-line.
+    async fn submit_direct(tasks_url: String, callback_base: &str) -> Result<String, Error> {
+        let http = TensorzeroHttpClient::new_testing().unwrap();
+        submit_seedance_task(
+            "Ark",
+            "ark",
+            tasks_url,
+            "key".to_string(),
+            &http,
+            &format!("{callback_base}/callback"),
+            &json!({ "model": "m" }),
+            ASYNC_TASK_TIMEOUT,
+            false,
+        )
+        .await
+    }
+
+    fn assert_unconfirmed(result: Result<String, Error>, up: &Upstream) {
+        let task_id =
+            result.expect("an accepted or unanswered submit must not trigger the fallback");
+        assert!(
+            task_id.starts_with("ark-unconfirmed-"),
+            "no upstream id, so a local one: {task_id}"
+        );
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks.len(), 1, "one failure callback: {callbacks:?}");
+        assert_eq!(callbacks[0]["state"], "fail");
+        assert_eq!(callbacks[0]["data"]["failMsg"], OUTCOME_UNKNOWN);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_submit_without_a_task_id_is_unknown_not_refused() {
+        // A 2xx in a shape we do not read: the task exists upstream.
+        let up = Upstream::new((200, json!({ "data": { "id": "t1" } })), vec![]);
+        let base = up.serve().await;
+        let result = submit_direct(format!("{base}/tasks"), &base).await;
+        assert_unconfirmed(result, &up);
+        assert_eq!(up.submitted.lock().unwrap().len(), 1, "submitted once");
+    }
+
+    #[tokio::test]
+    async fn a_submit_without_an_answer_is_unknown_not_refused() {
+        // The upstream takes the request and hangs up without replying.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tasks_url = format!("http://{}/tasks", listener.local_addr().unwrap());
+        spawn_ignoring_shutdown(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf).await;
+        });
+        let up = Upstream::new((500, json!({})), vec![]);
+        let base = up.serve().await;
+        let result = submit_direct(tasks_url, &base).await;
+        assert_unconfirmed(result, &up);
+    }
+
+    #[tokio::test]
+    async fn a_refused_submit_is_an_error_without_a_callback() {
+        let up = Upstream::new(
+            (400, json!({ "error": { "code": "InvalidParameter" } })),
+            vec![],
+        );
+        let base = up.serve().await;
+        submit_direct(format!("{base}/tasks"), &base)
+            .await
+            .expect_err("a refusal created no task, so the next upstream may take it");
+        assert!(up.callbacks().is_empty(), "the fallback reports, not us");
     }
 
     #[test]
