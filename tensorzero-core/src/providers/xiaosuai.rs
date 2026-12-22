@@ -1,5 +1,7 @@
-//! Sand AI MAGI-2 and ByteDance Seedance 2.x video through xiaosuai
-//! (Cloudsway / FUMO Lab).
+//! Sand AI MAGI-2, ByteDance Seedance 2.x and PixVerse V7 video through
+//! xiaosuai (Cloudsway / FUMO Lab).
+//!
+//! PixVerse shapes (`pixverse_*`) use PixVerse's own API; see `pixverse`.
 //!
 //! Seedance shapes (`seedance2_*`) use the host's Ark-compatible v3 tasks API,
 //! `POST {base}/api/v3/contents/generations/tasks` and `GET .../{id}`, with
@@ -54,6 +56,8 @@ use crate::http::TensorzeroHttpClient;
 use crate::providers::routerone::{self, RouteroneRequestShape};
 use crate::utils::spawn_ignoring_shutdown;
 
+mod pixverse;
+
 const PROVIDER_NAME: &str = "xiaosuai";
 const PROVIDER_TYPE: &str = "xiaosuai";
 const API_KEY_ENV: &str = "XIAOSU_API_KEY";
@@ -74,7 +78,11 @@ const POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ASYNC_TASK_TIMEOUT: Duration = Duration::from_secs(3600);
 /// The status API allows 10 reads per second per account; a 4 s 1080p render
 /// takes about a minute.
-const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(10)
+};
 /// How long status reads may fail in a row before the task is given up. A read
 /// failing does not mean the upstream stopped rendering (or billing).
 const POLL_ERROR_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -93,7 +101,7 @@ pub struct XiaosuaiProvider;
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[cfg_attr(feature = "ts-bindings", ts(export))]
 pub struct XiaosuaiMediaProxyConfig {
-    /// The upstream model id (`magi-2`), sent as `model` at both levels.
+    /// The upstream model id (`magi-2`, `seedance-2.5`, `pixverse-v7`).
     pub path: Arc<str>,
     /// The upstream host (default `https://model-api-m2.xiaosuai.com`).
     #[serde(default)]
@@ -126,10 +134,26 @@ pub enum XiaosuaiRequestShape {
     Seedance2ImageToVideo,
     /// Seedance 2.x reference-to-video (reference images / videos / audio).
     Seedance2ReferenceToVideo,
+    /// PixVerse text-to-video.
+    PixverseTextToVideo,
+    /// PixVerse image-to-video: one image.
+    PixverseImageToVideo,
+    /// PixVerse reference-to-video (Fusion): reference images / videos / audio.
+    PixverseReferenceToVideo,
 }
 
 impl XiaosuaiRequestShape {
-    /// The Seedance body these shapes send; `None` for MAGI-2.
+    /// The PixVerse endpoint these shapes call; `None` for the others.
+    fn pixverse(self) -> Option<pixverse::Mode> {
+        match self {
+            Self::PixverseTextToVideo => Some(pixverse::Mode::Text),
+            Self::PixverseImageToVideo => Some(pixverse::Mode::Image),
+            Self::PixverseReferenceToVideo => Some(pixverse::Mode::Reference),
+            _ => None,
+        }
+    }
+
+    /// The Seedance body these shapes send; `None` for the others.
     fn seedance(self) -> Option<RouteroneRequestShape> {
         match self {
             Self::Seedance2TextToVideo => Some(RouteroneRequestShape::Seedance2TextToVideo),
@@ -137,7 +161,12 @@ impl XiaosuaiRequestShape {
             Self::Seedance2ReferenceToVideo => {
                 Some(RouteroneRequestShape::Seedance2ReferenceToVideo)
             }
-            Self::MagiTextToVideo | Self::MagiImageToVideo | Self::MagiReferenceToVideo => None,
+            Self::MagiTextToVideo
+            | Self::MagiImageToVideo
+            | Self::MagiReferenceToVideo
+            | Self::PixverseTextToVideo
+            | Self::PixverseImageToVideo
+            | Self::PixverseReferenceToVideo => None,
         }
     }
 }
@@ -175,6 +204,20 @@ impl XiaosuaiProvider {
             )
             .await;
         }
+        if let Some(mode) = proxy.request_shape.pixverse() {
+            let (task_id, poll_url) =
+                pixverse::submit(mode, &proxy.path, input, &base, &api_key, http_client).await?;
+            return Ok(follow_task(
+                proxy.async_submission,
+                http_client,
+                &api_key,
+                poll_url,
+                callback_url,
+                task_id,
+                pixverse::classify_poll,
+            )
+            .await);
+        }
         let body = build_body(proxy.request_shape, &proxy.path, input)?;
         let raw_request = serde_json::to_string(&body).unwrap_or_default();
 
@@ -206,34 +249,51 @@ impl XiaosuaiProvider {
         })?;
 
         let poll_url = task_url(&base, &task_id);
-        if proxy.async_submission {
-            let http_client_bg = http_client.clone();
-            let api_key_bg = api_key.expose_secret().to_string();
-            let callback_url_bg = callback_url.to_string();
-            let task_id_bg = task_id.clone();
-            spawn_ignoring_shutdown(async move {
-                finish_task(
-                    &http_client_bg,
-                    &api_key_bg,
-                    &poll_url,
-                    &callback_url_bg,
-                    &task_id_bg,
-                )
-                .await;
-            });
-            return Ok(task_id);
-        }
-
-        finish_task(
+        Ok(follow_task(
+            proxy.async_submission,
             http_client,
-            api_key.expose_secret(),
-            &poll_url,
+            &api_key,
+            poll_url,
             callback_url,
-            &task_id,
+            task_id,
+            classify_poll,
+        )
+        .await)
+    }
+}
+
+/// See an accepted task through to its callback: in the background when the
+/// submission is async, else before returning. Returns the task id.
+async fn follow_task(
+    async_submission: bool,
+    http_client: &TensorzeroHttpClient,
+    api_key: &SecretString,
+    poll_url: String,
+    callback_url: &str,
+    task_id: String,
+    classify: fn(&Value) -> PollOutcome,
+) -> String {
+    let http_client = http_client.clone();
+    let api_key = api_key.expose_secret().to_string();
+    let callback_url = callback_url.to_string();
+    let id = task_id.clone();
+    let finish = async move {
+        finish_task(
+            &http_client,
+            &api_key,
+            &poll_url,
+            &callback_url,
+            &id,
+            classify,
         )
         .await;
-        Ok(task_id)
+    };
+    if async_submission {
+        spawn_ignoring_shutdown(finish);
+    } else {
+        finish.await;
     }
+    task_id
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -364,6 +424,11 @@ fn build_body(shape: XiaosuaiRequestShape, model: &str, input: &Value) -> Result
             return Err(invalid(
                 "Seedance shapes use the v3 tasks API, not MAGI-2's",
             ));
+        }
+        XiaosuaiRequestShape::PixverseTextToVideo
+        | XiaosuaiRequestShape::PixverseImageToVideo
+        | XiaosuaiRequestShape::PixverseReferenceToVideo => {
+            return Err(invalid("PixVerse shapes use PixVerse's API, not MAGI-2's"));
         }
         XiaosuaiRequestShape::MagiTextToVideo => {}
         XiaosuaiRequestShape::MagiImageToVideo => {
@@ -583,8 +648,9 @@ async fn finish_task(
     poll_url: &str,
     callback_url: &str,
     task_id: &str,
+    classify: fn(&Value) -> PollOutcome,
 ) {
-    match poll_until_done(http_client, api_key, poll_url, task_id).await {
+    match poll_until_done(http_client, api_key, poll_url, task_id, classify).await {
         Ok(output) if output.urls.is_empty() => {
             tracing::error!("{PROVIDER_NAME} task {task_id} completed but returned no video URL");
             post_media_callback_failure(
@@ -612,6 +678,7 @@ async fn poll_until_done(
     api_key: &str,
     url: &str,
     task_id: &str,
+    classify: fn(&Value) -> PollOutcome,
 ) -> Result<TaskOutput, String> {
     let deadline = Instant::now() + ASYNC_TASK_TIMEOUT;
     let mut failing_since: Option<Instant> = None;
@@ -632,7 +699,7 @@ async fn poll_until_done(
         match poll_once(http_client, api_key, url).await {
             Ok(body) => {
                 failing_since = None;
-                match classify_poll(&body) {
+                match classify(&body) {
                     PollOutcome::Done(output) => return Ok(output),
                     PollOutcome::Failed(reason) => return Err(reason),
                     PollOutcome::Pending => {}
@@ -669,6 +736,10 @@ async fn poll_once(
     let status = response.status();
     let raw = response.text().await.unwrap_or_default();
     let body: Option<Value> = serde_json::from_str(&raw).ok();
+    // PixVerse reports a failed read inside an HTTP 200 too.
+    if let Some(error) = body.as_ref().and_then(pixverse::envelope_error) {
+        return Err(format!("HTTP {status}: {error}"));
+    }
     if !status.is_success() {
         return Err(format!("HTTP {status}: {}", rejection_text(body.as_ref())));
     }
