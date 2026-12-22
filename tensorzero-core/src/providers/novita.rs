@@ -1,6 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lazy_static::lazy_static;
+use reqwest::StatusCode;
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use uuid::Uuid;
 
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{Error, ErrorDetails};
-use crate::http::TensorzeroHttpClient;
+use crate::http::{TensorzeroHttpClient, TensorzeroRequestBuilder};
 use crate::utils::spawn_ignoring_shutdown;
 
 const PROVIDER_NAME: &str = "Novita";
@@ -22,6 +23,10 @@ const PROVIDER_TYPE: &str = "novita";
 /// submit, single poll fetch). Bounds one network round-trip, not the whole
 /// generation.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Timeout for a synchronous GPT Image call, which returns only once the image
+/// is rendered, so this bounds the whole generation. Renders of 295s were seen
+/// alongside ones cut off at the 300s above (2026-12-22).
+const GPT_IMAGE_TIMEOUT: Duration = Duration::from_secs(900);
 /// Total wall-clock budget for a single async media generation to reach a
 /// terminal state. Heavy models (e.g. `sora_2_pro_i2v`) routinely render well
 /// past the old 300s; allow up to 1h before declaring a timeout. The
@@ -486,7 +491,7 @@ async fn infer_gpt_image_oai(
     let request = http_client
         .post(url)
         .bearer_auth(api_key.expose_secret())
-        .timeout(REQUEST_TIMEOUT);
+        .timeout(GPT_IMAGE_TIMEOUT);
     let request = if matches!(proxy.request_shape, NovitaRequestShape::GptImageOaiEdit) {
         let form = build_gpt_image_oai_form(input, body, http_client).await?;
         request.multipart(form)
@@ -494,18 +499,7 @@ async fn infer_gpt_image_oai(
         request.json(&Value::Object(body.clone()))
     };
 
-    let response = request.send().await.map_err(|e| {
-        Error::new(ErrorDetails::InferenceClient {
-            message: format!("Novita request failed: {e}"),
-            status_code: e.status(),
-            provider_type: PROVIDER_TYPE.to_string(),
-            raw_request: Some(serde_json::to_string(body).unwrap_or_default()),
-            raw_response: None,
-        })
-    })?;
-
-    let status = response.status();
-    let raw = response.text().await.unwrap_or_default();
+    let (status, raw) = send_gpt_image(request, GPT_IMAGE_TIMEOUT, body).await?;
     if !status.is_success() {
         return Err(Error::new(ErrorDetails::InferenceServer {
             message: format!("Novita returned {status}: {raw}"),
@@ -567,6 +561,34 @@ async fn infer_gpt_image_oai(
     let task_id = format!("novita-{}", Uuid::new_v4());
     post_media_callback(http_client, callback_url, &task_id, &urls, usage).await?;
     Ok(task_id)
+}
+
+/// Sends a synchronous GPT Image request and reads the whole response. A
+/// timeout says so, whether it hits before the headers or while the body is
+/// read: reqwest's own text ("error sending request") reads as a network fault.
+async fn send_gpt_image(
+    request: TensorzeroRequestBuilder<'_>,
+    timeout: Duration,
+    body: &serde_json::Map<String, Value>,
+) -> Result<(StatusCode, String), Error> {
+    let failed = |e: reqwest::Error| {
+        let message = if e.is_timeout() {
+            format!("Novita did not complete within {}s", timeout.as_secs())
+        } else {
+            format!("Novita request failed: {e}")
+        };
+        Error::new(ErrorDetails::InferenceClient {
+            message,
+            status_code: e.status(),
+            provider_type: PROVIDER_TYPE.to_string(),
+            raw_request: Some(serde_json::to_string(body).unwrap_or_default()),
+            raw_response: None,
+        })
+    };
+    let response = request.send().await.map_err(failed)?;
+    let status = response.status();
+    let raw = response.text().await.map_err(failed)?;
+    Ok((status, raw))
 }
 
 /// Synchronous Gemini-native image call (Nano Banana 2.1) over Novita's
@@ -3941,5 +3963,60 @@ mod kling_wan_tests {
             "UNKNOWN is reported apart from a failure: the poller keeps polling it \
              within WAN_UNKNOWN_GRACE of submit, since the status API can lag"
         );
+    }
+}
+
+#[cfg(test)]
+mod gpt_image_timeout_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// One connection: reads the request, writes `reply`, then either closes
+    /// or stays silent.
+    async fn send(reply: &'static str, then_close: bool) -> Result<(StatusCode, String), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            if !then_close {
+                std::future::pending::<()>().await;
+            }
+        });
+        let client = TensorzeroHttpClient::new_testing().unwrap();
+        let timeout = Duration::from_secs(1);
+        let request = client.post(url).timeout(timeout);
+        let result = send_gpt_image(request, timeout, &Map::new()).await;
+        server.abort();
+        result.map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn no_answer_in_time_is_reported_as_a_timeout() {
+        let err = send("", false).await.unwrap_err();
+        assert!(err.contains("Novita did not complete within 1s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_stalls_is_a_timeout_not_a_parse_error() {
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"data\":";
+        let err = send(head, false).await.unwrap_err();
+        assert!(err.contains("Novita did not complete within 1s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_not_a_timeout() {
+        let err = send("", true).await.unwrap_err();
+        assert!(err.contains("Novita request failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_keeps_its_status_and_body() {
+        let reply = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\n\r\nbusy";
+        let (status, raw) = send(reply, true).await.unwrap();
+        assert_eq!((status.as_u16(), raw.as_str()), (429, "busy"));
     }
 }
