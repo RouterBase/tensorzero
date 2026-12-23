@@ -60,6 +60,7 @@ use crate::jsonschema_util::JSONSchema;
 use crate::minijinja_util::TemplateConfig;
 use crate::model::ModelTable;
 use crate::observability::request_logging::HttpMetricData;
+use crate::providers::routerone::post_media_callback_failure;
 use crate::rate_limiting::{RateLimitingManager, ScopeInfo};
 use crate::relay::TensorzeroRelay;
 use crate::tool::{DynamicToolParams, ToolCallConfig, ToolChoice};
@@ -208,17 +209,25 @@ pub async fn inference_handler(
             .extra_overhead_labels
             .push(Label::new("function_name", "tensorzero::default"));
     }
-    let inference_output = Box::pin(inference(
-        config,
-        &http_client,
-        clickhouse_connection_info,
-        postgres_connection_info,
-        deferred_tasks,
-        rate_limiting_manager,
-        params,
-        api_key_ext,
-    ))
-    .await;
+    let callback_url = media_callback_url(&params);
+    let (task_tracker, callback_client) = (deferred_tasks.clone(), http_client.clone());
+    let inference = Box::pin(async move {
+        inference(
+            config,
+            &http_client,
+            clickhouse_connection_info,
+            postgres_connection_info,
+            deferred_tasks,
+            rate_limiting_manager,
+            params,
+            api_key_ext,
+        )
+        .await
+    });
+    let inference_output = match callback_url {
+        Some(url) => finish_without_caller(&task_tracker, callback_client, url, inference).await,
+        None => inference.await,
+    };
     let mut response = match inference_output {
         Ok(data) => {
             if let Some(variant_name) = data.exactly_one_variant {
@@ -241,6 +250,61 @@ pub async fn inference_handler(
     };
     response.extensions_mut().insert(metric_data);
     response
+}
+
+/// Where a media request wants its result delivered. `None` for everything
+/// else, streaming requests included.
+fn media_callback_url(params: &Params) -> Option<String> {
+    if params.stream.unwrap_or(false) {
+        return None;
+    }
+    params.params.media_generation.callback_url.clone()
+}
+
+/// Run a media request to its end even if the caller disconnects.
+///
+/// A synchronous image call holds the caller's connection for minutes, and the
+/// caller (a RouterBase api pod) can be replaced by a deploy meanwhile. Axum
+/// drops the handler when that connection closes, which used to abandon an
+/// image the upstream was still rendering and billing, with no callback: the
+/// generation then sat pending until RouterBase gave up on it 70 minutes later.
+///
+/// The result goes to `callback_url` either way. A success is delivered by the
+/// provider itself; a failure is normally this request's response, so only when
+/// nobody is left to read that is it sent as a callback. Tracked, so a gateway
+/// shutdown waits for it.
+async fn finish_without_caller<T: Send + 'static>(
+    deferred_tasks: &TaskTracker,
+    http_client: TensorzeroHttpClient,
+    callback_url: String,
+    inference: impl Future<Output = Result<T, Error>> + Send + 'static,
+) -> Result<T, Error> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    deferred_tasks.spawn(
+        async move {
+            // `send` hands the result back when the caller is gone.
+            match sender.send(inference.await) {
+                Ok(()) => {}
+                Err(Ok(_)) => tracing::info!("Media request finished after its caller left"),
+                Err(Err(e)) => {
+                    tracing::warn!("Media request failed after its caller left: {e}");
+                    post_media_callback_failure(
+                        &http_client,
+                        &callback_url,
+                        &format!("gateway-{}", Uuid::now_v7()),
+                        &e.to_string(),
+                    )
+                    .await;
+                }
+            }
+        }
+        .instrument(tracing::Span::current()),
+    );
+    receiver.await.unwrap_or_else(|_| {
+        Err(Error::new(ErrorDetails::InternalError {
+            message: format!("Media request task panicked. {IMPOSSIBLE_ERROR_MESSAGE}"),
+        }))
+    })
 }
 
 pub type InferenceStream =
@@ -3120,5 +3184,203 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// Media requests over real HTTP: a caller, the gateway's `/inference`, a
+/// synchronous image upstream, and the caller's callback endpoint.
+#[cfg(test)]
+mod media_disconnect_tests {
+    use super::*;
+    use crate::config::ConfigFileGlob;
+    use crate::testing::get_unit_test_gateway_handle;
+    use crate::utils::gateway::GatewayHandle;
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use serde_json::json;
+    use tokio::sync::{Semaphore, mpsc};
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct Setup {
+        gateway: GatewayHandle,
+        inference_url: String,
+        callback_url: String,
+        /// One message per request that reached the image upstream.
+        rendering: mpsc::UnboundedReceiver<()>,
+        /// Lets the upstream answer.
+        finish: Arc<Semaphore>,
+        callbacks: mpsc::UnboundedReceiver<Value>,
+    }
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        crate::utils::spawn_ignoring_shutdown(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn setup(status: StatusCode, answer: Value) -> Setup {
+        let (rendering_tx, rendering) = mpsc::unbounded_channel();
+        let (callback_tx, callbacks) = mpsc::unbounded_channel();
+        let finish = Arc::new(Semaphore::new(0));
+        let release = finish.clone();
+        let outside = serve(
+            Router::new()
+                .route(
+                    "/images/generations",
+                    post(move || async move {
+                        rendering_tx.send(()).unwrap();
+                        release.acquire().await.unwrap().forget();
+                        (status, Json(answer))
+                    }),
+                )
+                .route(
+                    "/callback",
+                    post(move |Json(body): Json<Value>| async move {
+                        callback_tx.send(body).unwrap();
+                    }),
+                ),
+        )
+        .await;
+
+        let file = tempfile::NamedTempFile::with_suffix(".toml").unwrap();
+        std::fs::write(
+            file.path(),
+            format!(
+                r#"
+                [functions.image_generate]
+                type = "chat"
+                [functions.image_generate.variants.seedream]
+                type = "media"
+                model = "seedream"
+                [functions.image_generate.variants.seedream.proxy]
+                provider = "ark"
+                path = "seedream"
+                api_base = "{outside}"
+                request_shape = "seedream_text_to_image"
+                "#
+            ),
+        )
+        .unwrap();
+        let glob = ConfigFileGlob::new_from_path(file.path()).unwrap();
+        let config = Box::pin(Config::load_from_path_optional_verify_credentials(
+            &glob, false,
+        ))
+        .await
+        .unwrap()
+        .into_config_without_writing_for_tests();
+
+        let gateway = get_unit_test_gateway_handle(Arc::new(config));
+        let app = Router::new()
+            .route("/inference", post(inference_handler))
+            .with_state(gateway.app_state.clone());
+        Setup {
+            inference_url: format!("{}/inference", serve(app).await),
+            callback_url: format!("{outside}/callback"),
+            gateway,
+            rendering,
+            finish,
+            callbacks,
+        }
+    }
+
+    impl Setup {
+        fn request(&self) -> impl Future<Output = reqwest::Response> + Send + 'static {
+            let request = reqwest::Client::new()
+                .post(&self.inference_url)
+                .json(&json!({
+                    "function_name": "image_generate",
+                    "variant_name": "seedream",
+                    "input": { "messages": [{ "role": "user", "content": "a red cube" }] },
+                    "params": { "media_generation": { "callback_url": self.callback_url } },
+                    "credentials": { "ARK_API_KEY": "test" },
+                    "dryrun": true,
+                }));
+            async move { request.send().await.unwrap() }
+        }
+
+        /// Send a request, and close its connection while the upstream works.
+        async fn leave_while_rendering(&mut self) {
+            #[expect(clippy::disallowed_methods)]
+            let caller = tokio::spawn(self.request());
+            tokio::time::timeout(WAIT, self.rendering.recv())
+                .await
+                .expect("the request should reach the upstream");
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            // Long enough for the gateway to notice the closed connection.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.finish.add_permits(1);
+        }
+
+        async fn callback(&mut self) -> Value {
+            tokio::time::timeout(WAIT, self.callbacks.recv())
+                .await
+                .expect("a callback should arrive")
+                .unwrap()
+        }
+
+        /// Wait for the request's task, then check nothing else was sent.
+        async fn no_more_callbacks(&mut self) {
+            self.gateway.app_state.deferred_tasks.close();
+            tokio::time::timeout(WAIT, self.gateway.app_state.deferred_tasks.wait())
+                .await
+                .expect("the request's task should end");
+            assert!(self.callbacks.try_recv().is_err(), "one callback at most");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_is_delivered_after_its_caller_left() {
+        let answer = json!({ "data": [{ "url": "https://img.example/1.png" }] });
+        let mut setup = setup(StatusCode::OK, answer).await;
+        setup.leave_while_rendering().await;
+        let body = setup.callback().await;
+        assert_eq!(body["state"], "success", "{body}");
+        assert!(body.to_string().contains("https://img.example/1.png"));
+        setup.no_more_callbacks().await;
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_caller_left_is_sent_as_a_callback() {
+        let answer = json!({ "error": { "code": "Sensitive", "message": "blocked by policy" } });
+        let mut setup = setup(StatusCode::BAD_REQUEST, answer).await;
+        setup.leave_while_rendering().await;
+        let body = setup.callback().await;
+        assert_eq!(body["state"], "fail", "{body}");
+        let reason = body["data"]["failMsg"].as_str().unwrap();
+        assert!(reason.contains("blocked by policy"), "{reason}");
+        setup.no_more_callbacks().await;
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_only_the_response_while_the_caller_waits() {
+        let answer = json!({ "error": { "code": "Sensitive", "message": "blocked by policy" } });
+        let mut setup = setup(StatusCode::BAD_REQUEST, answer).await;
+        setup.finish.add_permits(1);
+        let response = setup.request().await;
+        assert!(!response.status().is_success());
+        let text = response.text().await.unwrap();
+        assert!(text.contains("blocked by policy"), "{text}");
+        setup.no_more_callbacks().await;
+    }
+
+    #[test]
+    fn only_a_non_streaming_request_with_a_callback_outlives_its_caller() {
+        let with = |stream: bool, callback: Option<&str>| {
+            let mut params = Params {
+                stream: Some(stream),
+                ..Default::default()
+            };
+            params.params.media_generation.callback_url = callback.map(str::to_string);
+            media_callback_url(&params)
+        };
+        assert_eq!(with(false, Some("http://cb")).as_deref(), Some("http://cb"));
+        assert_eq!(with(true, Some("http://cb")), None);
+        assert_eq!(with(false, None), None);
     }
 }
