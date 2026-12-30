@@ -36,7 +36,16 @@
 //! - `magi_reference_to_video`: `reference_image` per `image_urls`,
 //!   `reference_video` per `video_urls`, `reference_audio` per `audio_urls`.
 //!
-//! MAGI-2 renders 1080p only, so `resolution` is always `1080p`. Every request
+//! MAGI-2.5 (`magi_ark_*` shapes, model `magi-2.5`) takes the same content and
+//! options, but the V0 API does not serve it. It uses the host's relay of Sand
+//! AI's Ark-compatible API, `POST {base}/compatible/ark/api/v3/contents/
+//! generations/tasks` and `GET .../{id}`: the V0 `parameters` object is the
+//! whole body, the answer is `{id}`, and a finished task carries
+//! `content.video_url` and the billed seconds as
+//! `usage.details.{input_video_duration, output_video_duration}`. Its success
+//! callback adds `usage.input_seconds`: input video is billed too.
+//!
+//! MAGI renders 1080p only, so `resolution` is always `1080p`. Every request
 //! carries an explicit `duration` (default 5 s) and `ratio` (default `16:9`):
 //! the upstream requires both, and a model-picked length would not match the
 //! hold sized for the requested one.
@@ -66,6 +75,8 @@ const TASKS_PATH: &str = "api/v0/tasks";
 /// Seedance is served on the same host through an Ark-compatible v3 tasks API
 /// (`POST` to create, `GET {path}/{id}` to read), relaying Volcengine Ark.
 const SEEDANCE_TASKS_PATH: &str = "api/v3/contents/generations/tasks";
+/// MAGI-2.5 on the host's relay of Sand AI's Ark-compatible API.
+const MAGI_ARK_TASKS_PATH: &str = "compatible/ark/api/v3/contents/generations/tasks";
 /// Wall-clock budget for a Seedance task once accepted. Kept inside
 /// RouterBase's 70-minute claim on the generation, like Ark's.
 const SEEDANCE_TASK_TIMEOUT: Duration = Duration::from_secs(50 * 60);
@@ -101,7 +112,8 @@ pub struct XiaosuaiProvider;
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[cfg_attr(feature = "ts-bindings", ts(export))]
 pub struct XiaosuaiMediaProxyConfig {
-    /// The upstream model id (`magi-2`, `seedance-2.5`, `pixverse-v7`).
+    /// The upstream model id (`magi-2`, `magi-2.5`, `seedance-2.5`,
+    /// `pixverse-v7`).
     pub path: Arc<str>,
     /// The upstream host (default `https://model-api-m2.xiaosuai.com`).
     #[serde(default)]
@@ -128,6 +140,12 @@ pub enum XiaosuaiRequestShape {
     MagiImageToVideo,
     /// MAGI-2 reference-to-video: reference images / videos / audio.
     MagiReferenceToVideo,
+    /// MAGI-2.5 text-to-video on the Ark-compatible API.
+    MagiArkTextToVideo,
+    /// MAGI-2.5 image-to-video (first and/or last frame).
+    MagiArkImageToVideo,
+    /// MAGI-2.5 reference-to-video (reference images / videos / audio).
+    MagiArkReferenceToVideo,
     /// Seedance 2.x text-to-video on the Ark-compatible v3 tasks API.
     Seedance2TextToVideo,
     /// Seedance 2.x image-to-video (first / last frame).
@@ -142,7 +160,37 @@ pub enum XiaosuaiRequestShape {
     PixverseReferenceToVideo,
 }
 
+/// Which media a MAGI request carries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MagiMode {
+    Text,
+    Image,
+    Reference,
+}
+
+/// The two task APIs that serve MAGI, which wrap the same parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MagiApi {
+    /// The reseller's V0 protocol: MAGI-2 only.
+    V0,
+    /// Sand AI's Ark-compatible API: MAGI-2.5.
+    Ark,
+}
+
 impl XiaosuaiRequestShape {
+    /// The MAGI API and mode these shapes use; `None` for the others.
+    fn magi(self) -> Option<(MagiApi, MagiMode)> {
+        match self {
+            Self::MagiTextToVideo => Some((MagiApi::V0, MagiMode::Text)),
+            Self::MagiImageToVideo => Some((MagiApi::V0, MagiMode::Image)),
+            Self::MagiReferenceToVideo => Some((MagiApi::V0, MagiMode::Reference)),
+            Self::MagiArkTextToVideo => Some((MagiApi::Ark, MagiMode::Text)),
+            Self::MagiArkImageToVideo => Some((MagiApi::Ark, MagiMode::Image)),
+            Self::MagiArkReferenceToVideo => Some((MagiApi::Ark, MagiMode::Reference)),
+            _ => None,
+        }
+    }
+
     /// The PixVerse endpoint these shapes call; `None` for the others.
     fn pixverse(self) -> Option<pixverse::Mode> {
         match self {
@@ -164,6 +212,9 @@ impl XiaosuaiRequestShape {
             Self::MagiTextToVideo
             | Self::MagiImageToVideo
             | Self::MagiReferenceToVideo
+            | Self::MagiArkTextToVideo
+            | Self::MagiArkImageToVideo
+            | Self::MagiArkReferenceToVideo
             | Self::PixverseTextToVideo
             | Self::PixverseImageToVideo
             | Self::PixverseReferenceToVideo => None,
@@ -218,11 +269,15 @@ impl XiaosuaiProvider {
             )
             .await);
         }
-        let body = build_body(proxy.request_shape, &proxy.path, input)?;
+        let (api, mode) = proxy
+            .request_shape
+            .magi()
+            .ok_or_else(|| invalid("unsupported xiaosuai request shape"))?;
+        let body = build_body(api, mode, &proxy.path, input)?;
         let raw_request = serde_json::to_string(&body).unwrap_or_default();
 
         let response = http_client
-            .post(create_url(&base)?)
+            .post(create_url(&base, api)?)
             .bearer_auth(api_key.expose_secret())
             .json(&body)
             .timeout(REQUEST_TIMEOUT)
@@ -239,7 +294,7 @@ impl XiaosuaiProvider {
             })?;
         let status = response.status();
         let raw = response.text().await.unwrap_or_default();
-        let task_id = parse_submit(status.as_u16(), &raw).map_err(|message| {
+        let task_id = parse_submit(status.as_u16(), &raw, api).map_err(|message| {
             Error::new(ErrorDetails::InferenceServer {
                 message,
                 provider_type: PROVIDER_TYPE.to_string(),
@@ -248,7 +303,7 @@ impl XiaosuaiProvider {
             })
         })?;
 
-        let poll_url = task_url(&base, &task_id);
+        let poll_url = task_url(&base, &task_id, api);
         Ok(follow_task(
             proxy.async_submission,
             http_client,
@@ -256,7 +311,10 @@ impl XiaosuaiProvider {
             poll_url,
             callback_url,
             task_id,
-            classify_poll,
+            match api {
+                MagiApi::V0 => classify_poll,
+                MagiApi::Ark => classify_ark_poll,
+            },
         )
         .await)
     }
@@ -375,16 +433,34 @@ fn api_base(configured: Option<&str>) -> String {
         .to_string()
 }
 
-fn create_url(base: &str) -> Result<Url, Error> {
-    format!("{base}/{TASKS_PATH}").parse::<Url>().map_err(|e| {
+impl MagiApi {
+    fn tasks_path(self) -> &'static str {
+        match self {
+            Self::V0 => TASKS_PATH,
+            Self::Ark => MAGI_ARK_TASKS_PATH,
+        }
+    }
+
+    /// The field of a create answer that holds the task id.
+    fn task_id_field(self) -> &'static str {
+        match self {
+            Self::V0 => "task_id",
+            Self::Ark => "id",
+        }
+    }
+}
+
+fn create_url(base: &str, api: MagiApi) -> Result<Url, Error> {
+    let path = api.tasks_path();
+    format!("{base}/{path}").parse::<Url>().map_err(|e| {
         Error::new(ErrorDetails::InvalidBaseUrl {
             message: format!("Failed to construct the {PROVIDER_NAME} URL: {e}"),
         })
     })
 }
 
-fn task_url(base: &str, task_id: &str) -> String {
-    format!("{base}/{TASKS_PATH}/{task_id}")
+fn task_url(base: &str, task_id: &str, api: MagiApi) -> String {
+    format!("{base}/{}/{task_id}", api.tasks_path())
 }
 
 /// Seedance's create endpoint; a task is read at `{this}/{id}`.
@@ -413,25 +489,13 @@ fn media_item(kind: &str, url: &str, role: &str) -> Value {
 
 /// Build the create-task body. Only documented fields are forwarded; the body
 /// is built from known keys, so RouterBase-internal fields never leak upstream.
-fn build_body(shape: XiaosuaiRequestShape, model: &str, input: &Value) -> Result<Value, Error> {
-    // MAGI-2 takes exactly one non-blank text item, for every task.
-    let prompt = str_field(input, "prompt").ok_or_else(|| invalid("MAGI-2 requires a prompt"))?;
+fn build_body(api: MagiApi, mode: MagiMode, model: &str, input: &Value) -> Result<Value, Error> {
+    // MAGI takes exactly one non-blank text item, for every task.
+    let prompt = str_field(input, "prompt").ok_or_else(|| invalid("MAGI requires a prompt"))?;
     let mut content: Vec<Value> = vec![json!({ "type": "text", "text": prompt })];
-    match shape {
-        XiaosuaiRequestShape::Seedance2TextToVideo
-        | XiaosuaiRequestShape::Seedance2ImageToVideo
-        | XiaosuaiRequestShape::Seedance2ReferenceToVideo => {
-            return Err(invalid(
-                "Seedance shapes use the v3 tasks API, not MAGI-2's",
-            ));
-        }
-        XiaosuaiRequestShape::PixverseTextToVideo
-        | XiaosuaiRequestShape::PixverseImageToVideo
-        | XiaosuaiRequestShape::PixverseReferenceToVideo => {
-            return Err(invalid("PixVerse shapes use PixVerse's API, not MAGI-2's"));
-        }
-        XiaosuaiRequestShape::MagiTextToVideo => {}
-        XiaosuaiRequestShape::MagiImageToVideo => {
+    match mode {
+        MagiMode::Text => {}
+        MagiMode::Image => {
             let first = url_list(input, "image_urls")
                 .into_iter()
                 .next()
@@ -439,7 +503,7 @@ fn build_body(shape: XiaosuaiRequestShape, model: &str, input: &Value) -> Result
             let last = last_frame(input);
             if first.is_none() && last.is_none() {
                 return Err(invalid(
-                    "MAGI-2 image-to-video requires a first frame (`image_urls`) or a last frame (`last_frame_url`)",
+                    "MAGI image-to-video requires a first frame (`image_urls`) or a last frame (`last_frame_url`)",
                 ));
             }
             if let Some(first) = first {
@@ -449,7 +513,7 @@ fn build_body(shape: XiaosuaiRequestShape, model: &str, input: &Value) -> Result
                 content.push(media_item("image", last, "last_frame"));
             }
         }
-        XiaosuaiRequestShape::MagiReferenceToVideo => {
+        MagiMode::Reference => {
             let before = content.len();
             for (field, kind, role) in [
                 ("image_urls", "image", "reference_image"),
@@ -462,7 +526,7 @@ fn build_body(shape: XiaosuaiRequestShape, model: &str, input: &Value) -> Result
             }
             if content.len() == before {
                 return Err(invalid(
-                    "MAGI-2 reference-to-video requires at least one of `image_urls`, `video_urls` or `audio_urls`",
+                    "MAGI reference-to-video requires at least one of `image_urls`, `video_urls` or `audio_urls`",
                 ));
             }
         }
@@ -497,11 +561,14 @@ fn build_body(shape: XiaosuaiRequestShape, model: &str, input: &Value) -> Result
         }
     }
 
-    Ok(json!({
-        "model": model,
-        "operate": "video.generate",
-        "parameters": parameters,
-    }))
+    Ok(match api {
+        MagiApi::V0 => json!({
+            "model": model,
+            "operate": "video.generate",
+            "parameters": parameters,
+        }),
+        MagiApi::Ark => Value::Object(parameters),
+    })
 }
 
 /// The upstream's rejection text, `<code>: <message>` (plus the request id).
@@ -534,7 +601,7 @@ fn rejection_text(raw: Option<&Value>) -> String {
 }
 
 /// The task id of an accepted submit, or the error message to report.
-fn parse_submit(status: u16, raw: &str) -> Result<String, String> {
+fn parse_submit(status: u16, raw: &str, api: MagiApi) -> Result<String, String> {
     let json: Option<Value> = serde_json::from_str(raw).ok();
     if !(200..300).contains(&status) {
         return Err(format!(
@@ -544,7 +611,7 @@ fn parse_submit(status: u16, raw: &str) -> Result<String, String> {
     }
     let task_id = json
         .as_ref()
-        .and_then(|v| v.get("task_id"))
+        .and_then(|v| v.get(api.task_id_field()))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
     match task_id {
@@ -633,6 +700,48 @@ fn classify_poll(body: &Value) -> PollOutcome {
                 .unwrap_or_default();
             let usage =
                 seconds(raw.get("duration")).map(|s| json!({ "output_seconds": s, "seconds": s }));
+            PollOutcome::Done(TaskOutput { urls, usage })
+        }
+        "failed" | "canceled" | "cancelled" | "expired" => {
+            PollOutcome::Failed(failure_reason(body))
+        }
+        _ => PollOutcome::Pending,
+    }
+}
+
+/// The Ark-compatible answer: `queued` / `running` keep polling. The billed
+/// seconds come from `usage.details`; an input length it leaves out is left
+/// out here too, and RouterBase then uses the one it measured.
+fn classify_ark_poll(body: &Value) -> PollOutcome {
+    let status = body
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match status.as_str() {
+        "succeeded" => {
+            let urls = body
+                .pointer("/content/video_url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+                .map(|u| vec![u.to_string()])
+                .unwrap_or_default();
+            let output = seconds(body.pointer("/usage/details/output_video_duration"))
+                .or_else(|| seconds(body.get("duration")));
+            let input = body
+                .pointer("/usage/details/input_video_duration")
+                .and_then(Value::as_f64)
+                .filter(|s| s.is_finite() && *s >= 0.0);
+            let usage = output.map(|output| {
+                let mut usage = json!({
+                    "output_seconds": output,
+                    "seconds": output + input.unwrap_or(0.0),
+                });
+                if let Some(input) = input {
+                    usage["input_seconds"] = json!(input);
+                }
+                usage
+            });
             PollOutcome::Done(TaskOutput { urls, usage })
         }
         "failed" | "canceled" | "cancelled" | "expired" => {
@@ -849,7 +958,8 @@ mod tests {
     #[test]
     fn text_to_video_sends_the_v0_task_body() {
         let body = build_body(
-            XiaosuaiRequestShape::MagiTextToVideo,
+            MagiApi::V0,
+            MagiMode::Text,
             "magi-2",
             &json!({
                 "prompt": "a red kite over a windy beach",
@@ -883,7 +993,8 @@ mod tests {
     #[test]
     fn duration_and_ratio_always_go_upstream() {
         let body = build_body(
-            XiaosuaiRequestShape::MagiTextToVideo,
+            MagiApi::V0,
+            MagiMode::Text,
             "magi-2",
             &json!({"prompt": "waves"}),
         )
@@ -901,7 +1012,8 @@ mod tests {
     #[test]
     fn text_to_video_requires_a_prompt() {
         let err = build_body(
-            XiaosuaiRequestShape::MagiTextToVideo,
+            MagiApi::V0,
+            MagiMode::Text,
             "magi-2",
             &json!({"prompt": " "}),
         )
@@ -912,7 +1024,8 @@ mod tests {
     #[test]
     fn image_to_video_sends_first_and_last_frames_with_roles() {
         let body = build_body(
-            XiaosuaiRequestShape::MagiImageToVideo,
+            MagiApi::V0,
+            MagiMode::Image,
             "magi-2",
             &json!({
                 "prompt": "zoom in",
@@ -931,7 +1044,8 @@ mod tests {
             "frames are image_url items with first_frame / last_frame roles"
         );
         let err = build_body(
-            XiaosuaiRequestShape::MagiImageToVideo,
+            MagiApi::V0,
+            MagiMode::Image,
             "magi-2",
             &json!({"prompt": "zoom in"}),
         )
@@ -942,7 +1056,8 @@ mod tests {
     #[test]
     fn reference_to_video_lists_every_reference_after_the_prompt() {
         let body = build_body(
-            XiaosuaiRequestShape::MagiReferenceToVideo,
+            MagiApi::V0,
+            MagiMode::Reference,
             "magi-2",
             &json!({
                 "prompt": "image 1 dances to audio 1",
@@ -964,7 +1079,8 @@ mod tests {
         );
         assert!(
             build_body(
-                XiaosuaiRequestShape::MagiReferenceToVideo,
+                MagiApi::V0,
+                MagiMode::Reference,
                 "magi-2",
                 &json!({"image_urls": ["https://x/a.png"]}),
             )
@@ -973,7 +1089,8 @@ mod tests {
         );
         assert!(
             build_body(
-                XiaosuaiRequestShape::MagiReferenceToVideo,
+                MagiApi::V0,
+                MagiMode::Reference,
                 "magi-2",
                 &json!({"prompt": "x"}),
             )
@@ -985,7 +1102,8 @@ mod tests {
     #[test]
     fn internal_fields_never_reach_the_upstream() {
         let body = build_body(
-            XiaosuaiRequestShape::MagiTextToVideo,
+            MagiApi::V0,
+            MagiMode::Text,
             "magi-2",
             &json!({"prompt": "p", "input_video_seconds": 3, "draft": true, "seed": -1}),
         )
@@ -1004,21 +1122,23 @@ mod tests {
         assert_eq!(
             parse_submit(
                 200,
-                r#"{"task_id":"magi2-libtv-1a61ff44","status":"submitted"}"#
+                r#"{"task_id":"magi2-libtv-1a61ff44","status":"submitted"}"#,
+                MagiApi::V0,
             ),
             Ok("magi2-libtv-1a61ff44".to_string())
         );
         let err = parse_submit(
             401,
             r#"{"error":{"message":"api key is error","type":"invalid_authentication","code":"401"},"request_id":"300e49e2"}"#,
+            MagiApi::V0,
         )
         .unwrap_err();
         assert!(
             err.contains("401: api key is error") && err.ends_with("[request_id: 300e49e2]"),
             "a rejection reads as `<code>: <message> [request_id: ...]`: {err}"
         );
-        assert!(parse_submit(200, r#"{"status":"submitted"}"#).is_err());
-        assert!(parse_submit(502, "<html>bad gateway</html>").is_err());
+        assert!(parse_submit(200, r#"{"status":"submitted"}"#, MagiApi::V0).is_err());
+        assert!(parse_submit(502, "<html>bad gateway</html>", MagiApi::V0).is_err());
     }
 
     #[test]
@@ -1072,13 +1192,13 @@ mod tests {
             "https://h/ ".trim().trim_end_matches('/')
         );
         assert_eq!(
-            create_url("https://model-api-m2.xiaosuai.com")
+            create_url("https://model-api-m2.xiaosuai.com", MagiApi::V0)
                 .unwrap()
                 .as_str(),
             "https://model-api-m2.xiaosuai.com/api/v0/tasks"
         );
         assert_eq!(
-            task_url("https://model-api-m2.xiaosuai.com", "t1"),
+            task_url("https://model-api-m2.xiaosuai.com", "t1", MagiApi::V0),
             "https://model-api-m2.xiaosuai.com/api/v0/tasks/t1"
         );
         for (name, shape) in [
@@ -1167,14 +1287,14 @@ mod seedance_tests {
     }
 
     #[test]
-    fn the_magi_body_builder_refuses_seedance_shapes() {
-        let err = build_body(
-            XiaosuaiRequestShape::Seedance2TextToVideo,
-            "seedance-2.5",
-            &json!({ "prompt": "a cat" }),
-        )
-        .expect_err("Seedance never goes through the MAGI-2 body");
-        assert!(err.to_string().contains("v3 tasks API"), "{err}");
+    fn only_magi_shapes_reach_the_magi_body_builder() {
+        assert_eq!(XiaosuaiRequestShape::Seedance2TextToVideo.magi(), None);
+        assert_eq!(XiaosuaiRequestShape::PixverseTextToVideo.magi(), None);
+        assert_eq!(
+            XiaosuaiRequestShape::MagiTextToVideo.magi(),
+            Some((MagiApi::V0, MagiMode::Text)),
+            "MAGI-2 stays on the V0 protocol"
+        );
     }
 
     #[tokio::test]
@@ -1269,5 +1389,153 @@ mod seedance_tests {
                 .contains("may contain a real person"),
             "the upstream reason reaches the caller: {callbacks:?}"
         );
+    }
+}
+
+/// MAGI-2.5. The answers are the ones the upstream gave on 2026-12-30.
+#[cfg(test)]
+mod magi_ark_tests {
+    use super::*;
+    use crate::providers::routerone::mock_tasks::Upstream;
+
+    fn finished(details: Value) -> Value {
+        json!({
+            "id": "magi2-task-1", "model": "magi-2.5", "status": "succeeded",
+            "content": { "video_url": "https://r/v.mp4" },
+            "usage": { "details": details },
+            "resolution": "1080p", "ratio": "16:9", "duration": 4, "framespersecond": 25,
+        })
+    }
+
+    #[test]
+    fn the_body_is_flat_with_the_same_content_as_magi_2() {
+        for (name, mode) in [
+            ("magi_ark_text_to_video", MagiMode::Text),
+            ("magi_ark_image_to_video", MagiMode::Image),
+            ("magi_ark_reference_to_video", MagiMode::Reference),
+        ] {
+            let shape: XiaosuaiRequestShape = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(shape.magi(), Some((MagiApi::Ark, mode)), "{name}");
+        }
+        let input = json!({
+            "prompt": "zoom in", "duration": "8", "seed": 7, "generate_audio": false,
+            "image_urls": ["https://x/first.png"], "last_frame_url": "https://x/last.png",
+            "input_video_seconds": 3,
+        });
+        let ark = build_body(MagiApi::Ark, MagiMode::Image, "magi-2.5", &input).unwrap();
+        assert_eq!(
+            ark,
+            json!({
+                "model": "magi-2.5",
+                "content": [
+                    {"type": "text", "text": "zoom in"},
+                    {"type": "image_url", "image_url": {"url": "https://x/first.png"}, "role": "first_frame"},
+                    {"type": "image_url", "image_url": {"url": "https://x/last.png"}, "role": "last_frame"},
+                ],
+                "duration": 8, "ratio": "16:9", "resolution": "1080p",
+                "seed": 7, "generate_audio": false,
+            }),
+            "only documented fields, at the top level"
+        );
+        assert_eq!(
+            build_body(MagiApi::V0, MagiMode::Image, "magi-2.5", &input).unwrap()["parameters"],
+            ark,
+            "both APIs take the same parameters"
+        );
+    }
+
+    #[test]
+    fn billed_seconds_come_from_the_usage_details() {
+        let with_clip = finished(json!({
+            "input_image_count": 0, "input_video_count": 1,
+            "input_video_duration": 2.5, "output_video_duration": 4,
+        }));
+        assert_eq!(
+            classify_ark_poll(&with_clip),
+            PollOutcome::Done(TaskOutput {
+                urls: vec!["https://r/v.mp4".to_string()],
+                usage: Some(json!({"input_seconds": 2.5, "output_seconds": 4.0, "seconds": 6.5})),
+            }),
+            "the input length keeps its fraction"
+        );
+        let usage = |body: &Value| match classify_ark_poll(body) {
+            PollOutcome::Done(output) => output.usage,
+            other => panic!("expected a finished task, got {other:?}"),
+        };
+        assert_eq!(
+            usage(&finished(
+                json!({"input_video_duration": 0, "output_video_duration": 4})
+            )),
+            Some(json!({"input_seconds": 0.0, "output_seconds": 4.0, "seconds": 4.0})),
+            "no input video is a reported zero"
+        );
+        assert_eq!(
+            usage(&finished(json!({"output_video_duration": 4}))),
+            Some(json!({"output_seconds": 4.0, "seconds": 4.0})),
+            "an unreported input length stays unreported"
+        );
+        assert_eq!(
+            usage(&finished(json!({}))),
+            Some(json!({"output_seconds": 4.0, "seconds": 4.0})),
+            "without usage the rendered length is the output"
+        );
+    }
+
+    #[test]
+    fn pending_and_failed_tasks_are_told_apart() {
+        for s in ["queued", "running"] {
+            assert_eq!(
+                classify_ark_poll(&json!({"id": "t", "status": s})),
+                PollOutcome::Pending
+            );
+        }
+        assert_eq!(
+            classify_ark_poll(&json!({"status": "failed",
+                "error": {"code": "InputSensitiveContentDetected", "message": "blocked"}})),
+            PollOutcome::Failed("InputSensitiveContentDetected: blocked".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_is_sent_once_and_its_video_and_seconds_are_delivered() {
+        let up = Upstream::accepting(
+            "magi2-task-1",
+            vec![(
+                200,
+                finished(json!({"input_video_duration": 2.5, "output_video_duration": 4})),
+            )],
+        );
+        let base = up.serve().await;
+        let http = TensorzeroHttpClient::new_testing().unwrap();
+        let mut credentials = InferenceCredentials::new();
+        credentials.insert(
+            "XIAOSU_MAGI_TEST_KEY".to_string(),
+            SecretString::from("key".to_string()),
+        );
+        let task_id = XiaosuaiProvider::infer_media_proxy(
+            &XiaosuaiMediaProxyConfig {
+                path: "magi-2.5".into(),
+                api_base: Some(base.clone()),
+                api_key_env: Some("XIAOSU_MAGI_TEST_KEY".to_string()),
+                async_submission: false,
+                request_shape: XiaosuaiRequestShape::MagiArkReferenceToVideo,
+            },
+            Some(&format!("{base}/callback")),
+            &json!({"prompt": "same motion", "video_urls": ["https://x/v.mp4"]}),
+            &http,
+            &credentials,
+        )
+        .await
+        .expect("the upstream accepted the task");
+        assert_eq!(task_id, "magi2-task-1");
+        let sent = up.submitted.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "a submit is never repeated");
+        assert_eq!(sent[0]["model"], "magi-2.5");
+        assert_eq!(sent[0]["content"][1]["role"], "reference_video");
+        let callbacks = up.callbacks();
+        assert_eq!(callbacks[0]["state"], "success");
+        assert_eq!(callbacks[0]["resultUrls"][0], "https://r/v.mp4");
+        assert_eq!(callbacks[0]["usage"]["input_seconds"], 2.5);
+        assert_eq!(callbacks[0]["usage"]["output_seconds"], 4.0);
     }
 }

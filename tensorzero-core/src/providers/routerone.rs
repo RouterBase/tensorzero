@@ -1547,6 +1547,15 @@ pub(crate) mod mock_tasks {
                 // Xiaosu's, under its host.
                 .route("/api/v3/contents/generations/tasks", post(submit))
                 .route("/api/v3/contents/generations/tasks/{id}", get(poll))
+                // MAGI-2.5 behind xiaosuai's relay.
+                .route(
+                    "/compatible/ark/api/v3/contents/generations/tasks",
+                    post(submit),
+                )
+                .route(
+                    "/compatible/ark/api/v3/contents/generations/tasks/{id}",
+                    get(poll),
+                )
                 .route("/callback", post(callback))
                 .with_state(self.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
