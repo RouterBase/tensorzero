@@ -142,7 +142,7 @@ pub enum XiaosuaiRequestShape {
     MagiReferenceToVideo,
     /// MAGI-2.5 text-to-video on the Ark-compatible API.
     MagiArkTextToVideo,
-    /// MAGI-2.5 image-to-video (first and/or last frame).
+    /// MAGI-2.5 image-to-video: a first frame, optionally with a last one.
     MagiArkImageToVideo,
     /// MAGI-2.5 reference-to-video (reference images / videos / audio).
     MagiArkReferenceToVideo,
@@ -501,6 +501,11 @@ fn build_body(api: MagiApi, mode: MagiMode, model: &str, input: &Value) -> Resul
                 .next()
                 .or_else(|| str_field(input, "image"));
             let last = last_frame(input);
+            if first.is_none() && api == MagiApi::Ark {
+                return Err(invalid(
+                    "MAGI-2.5 image-to-video requires a first frame (`image_urls`)",
+                ));
+            }
             if first.is_none() && last.is_none() {
                 return Err(invalid(
                     "MAGI image-to-video requires a first frame (`image_urls`) or a last frame (`last_frame_url`)",
@@ -710,8 +715,9 @@ fn classify_poll(body: &Value) -> PollOutcome {
 }
 
 /// The Ark-compatible answer: `queued` / `running` keep polling. The billed
-/// seconds come from `usage.details`; an input length it leaves out is left
-/// out here too, and RouterBase then uses the one it measured.
+/// seconds come from `usage.details`, which leaves the input length out when
+/// the clips were not billed: that is a zero here, or RouterBase would charge
+/// the length it measured. Without `details` the input stays unreported.
 fn classify_ark_poll(body: &Value) -> PollOutcome {
     let status = body
         .get("status")
@@ -726,12 +732,13 @@ fn classify_ark_poll(body: &Value) -> PollOutcome {
                 .filter(|u| !u.is_empty())
                 .map(|u| vec![u.to_string()])
                 .unwrap_or_default();
-            let output = seconds(body.pointer("/usage/details/output_video_duration"))
+            let details = body.pointer("/usage/details").filter(|d| d.is_object());
+            let output = seconds(details.and_then(|d| d.get("output_video_duration")))
                 .or_else(|| seconds(body.get("duration")));
-            let input = body
-                .pointer("/usage/details/input_video_duration")
-                .and_then(Value::as_f64)
-                .filter(|s| s.is_finite() && *s >= 0.0);
+            let input = details.and_then(|d| match d.get("input_video_duration") {
+                None | Some(Value::Null) => Some(0.0),
+                Some(s) => s.as_f64().filter(|s| s.is_finite() && *s >= 0.0),
+            });
             let usage = output.map(|output| {
                 let mut usage = json!({
                     "output_seconds": output,
@@ -1442,6 +1449,11 @@ mod magi_ark_tests {
             ark,
             "both APIs take the same parameters"
         );
+        let last_only = json!({"prompt": "zoom in", "last_frame_url": "https://x/last.png"});
+        assert!(
+            build_body(MagiApi::Ark, MagiMode::Image, "magi-2.5", &last_only).is_err(),
+            "MAGI-2.5 takes a last frame only with a first one"
+        );
     }
 
     #[test]
@@ -1470,14 +1482,16 @@ mod magi_ark_tests {
             "no input video is a reported zero"
         );
         assert_eq!(
-            usage(&finished(json!({"output_video_duration": 4}))),
-            Some(json!({"output_seconds": 4.0, "seconds": 4.0})),
-            "an unreported input length stays unreported"
+            usage(&finished(
+                json!({"input_video_count": 1, "output_video_duration": 4})
+            )),
+            Some(json!({"input_seconds": 0.0, "output_seconds": 4.0, "seconds": 4.0})),
+            "a clip the upstream did not bill is not charged"
         );
         assert_eq!(
-            usage(&finished(json!({}))),
+            usage(&finished(Value::Null)),
             Some(json!({"output_seconds": 4.0, "seconds": 4.0})),
-            "without usage the rendered length is the output"
+            "without details the rendered length is the output and the input is unreported"
         );
     }
 
