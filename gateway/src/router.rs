@@ -13,6 +13,7 @@ use axum::{
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::sync::Arc;
 use tensorzero_auth::middleware::TensorzeroAuthMiddlewareStateInner;
+use tensorzero_auth::static_key::StaticServiceKey;
 use tensorzero_core::endpoints::TensorzeroAuthMiddlewareState;
 use tensorzero_core::observability::TracerWrapper;
 use tensorzero_core::observability::request_logging::InFlightRequestsData;
@@ -26,6 +27,7 @@ pub fn build_axum_router(
     otel_tracer: Option<Arc<TracerWrapper>>,
     app_state: AppStateData,
     metrics_handle: PrometheusHandle,
+    static_key: Option<StaticServiceKey>,
 ) -> (Router, InFlightRequestsData) {
     let api_routes = build_api_routes(otel_tracer, metrics_handle);
     // The path was just `/` (or multiple slashes)
@@ -44,6 +46,7 @@ pub fn build_axum_router(
             pool: app_state.postgres_connection_info.get_pool().cloned(),
             error_json: app_state.config.gateway.unstable_error_json,
             base_path: (!base_path.is_empty()).then(|| base_path.to_string()),
+            static_key,
         });
         router = router.layer(middleware::from_fn_with_state(
             state,
