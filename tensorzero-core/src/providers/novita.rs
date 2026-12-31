@@ -157,6 +157,14 @@ pub enum NovitaRequestShape {
     /// seconds.
     #[serde(rename = "kling_v4_omni_video")]
     KlingV4OmniVideo,
+    /// Kling 4.5 draft-to-video (`/v3/kling/draft-to-video/kling-4.5-preview`):
+    /// renders the 1080p version of a finished 480p clip, named by
+    /// `upstream_draft_id` (that clip's `outputs[].id`, which RouterBase looks
+    /// up from the caller's own generation). It takes no prompt, image,
+    /// duration or aspect ratio. Kling 4.5 text- and image-to-video use the
+    /// 4.0 shapes above on their own routes.
+    #[serde(rename = "kling_draft_to_video")]
+    KlingDraftToVideo,
     /// Alibaba Wan 3.0 text-to-video on the DashScope protocol
     /// (`/v3/aliyun/.../video-synthesis`, see the Kling / Wan section below). The body `model`
     /// (`wan3.0-video` / `wan3.0-video-prime`) comes from the variant's
@@ -1271,6 +1279,7 @@ fn build_body(shape: &NovitaRequestShape, input: &Value) -> Result<Value, Error>
         | NovitaRequestShape::KlingV4TextToVideo
         | NovitaRequestShape::KlingV4ImageToVideo
         | NovitaRequestShape::KlingV4OmniVideo
+        | NovitaRequestShape::KlingDraftToVideo
         | NovitaRequestShape::Wan3TextToVideo
         | NovitaRequestShape::Wan3ImageToVideo
         | NovitaRequestShape::Wan3ReferenceToVideo => &[],
@@ -1981,9 +1990,17 @@ async fn post_media_callback(
         })
     })?;
     let body = media_callback_success_body(task_id, &result_json, urls, usage);
+    send_media_callback(http_client, callback_url, &body).await
+}
+
+async fn send_media_callback(
+    http_client: &TensorzeroHttpClient,
+    callback_url: &str,
+    body: &Value,
+) -> Result<(), Error> {
     let response = http_client
         .post(callback_url)
-        .json(&body)
+        .json(body)
         .send()
         .await
         .map_err(|e| {
@@ -2057,11 +2074,13 @@ async fn post_media_callback_failure(
 // the Novita provider, but each family keeps its vendor's own request and task
 // shapes instead of Novita's flat `/v3/async/<model>` bodies:
 //
-// - Kling: `POST /v3/kling/{text-to-video|image-to-video|omni-video|motion-control}/{model}`
+// - Kling: `POST /v3/kling/{text-to-video|image-to-video|omni-video|motion-control|draft-to-video}/{model}`
 //   with `prompt` / `contents[]` + `settings{}`; answers `{code: 0, data: {id}}`.
 //   Poll `GET /v3/kling/tasks?task_ids={id}` until `data[0].status` is
-//   terminal; a finished task lists `outputs[]` (`type: video`, `url`,
-//   `duration`) and, when the request carried video, `usage.input_duration`.
+//   terminal; a finished task lists `outputs[]` (`type: video`, `id`, `url`,
+//   `duration`, and `expires_at` on a 480p draft) and `usage` with
+//   `output_duration` (the seconds Kling bills) and, when the request carried
+//   video, `input_duration`.
 // - Wan: `POST /v3/aliyun/api/v1/services/aigc/video-generation/video-synthesis`
 //   with `{model, input: {prompt, media[]}, parameters{}}`; answers
 //   `{output: {task_id}}`. Poll `GET /v3/aliyun/api/v1/tasks/{id}` until
@@ -2114,7 +2133,8 @@ fn original_factory_protocol(shape: &NovitaRequestShape) -> Option<Protocol> {
         | NovitaRequestShape::KlingV3MotionControl
         | NovitaRequestShape::KlingV4TextToVideo
         | NovitaRequestShape::KlingV4ImageToVideo
-        | NovitaRequestShape::KlingV4OmniVideo => Some(Protocol::Kling),
+        | NovitaRequestShape::KlingV4OmniVideo
+        | NovitaRequestShape::KlingDraftToVideo => Some(Protocol::Kling),
         NovitaRequestShape::Wan3TextToVideo
         | NovitaRequestShape::Wan3ImageToVideo
         | NovitaRequestShape::Wan3ReferenceToVideo => Some(Protocol::Wan),
@@ -2322,6 +2342,11 @@ fn build_original_factory_body(
             }
             Ok(json!({ "contents": contents, "settings": settings }))
         }
+        NovitaRequestShape::KlingDraftToVideo => {
+            let draft = str_field(input, "upstream_draft_id")
+                .ok_or_else(|| invalid("Kling draft-to-video requires a draft"))?;
+            Ok(json!({ "draft_id": draft, "settings": { "resolution": "1080p" } }))
+        }
         NovitaRequestShape::Wan3TextToVideo
         | NovitaRequestShape::Wan3ImageToVideo
         | NovitaRequestShape::Wan3ReferenceToVideo => build_wan_body(shape, model, prompt, input),
@@ -2479,11 +2504,13 @@ fn poll_url(protocol: Protocol, base: &str, task_id: &str) -> String {
     }
 }
 
-/// A finished task: the video URLs and the billable usage in seconds.
+/// A finished task: the video URLs, the billable usage in seconds, and (Kling)
+/// one metadata item per URL.
 #[derive(Debug, Default, PartialEq)]
 struct TaskOutput {
     pub urls: Vec<String>,
     pub usage: Option<Value>,
+    pub items: Vec<Value>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -2527,6 +2554,26 @@ fn classify_poll(protocol: Protocol, body: &Value) -> PollOutcome {
     }
 }
 
+/// What RouterBase keeps next to a Kling video: its upstream id, which a later
+/// draft-to-video request needs, and until when a draft can be used that way
+/// (Kling sends `expires_at` in milliseconds, for 480p drafts only; kept in
+/// seconds like RouterBase's other timestamps).
+fn kling_output_item(output: &Value) -> Value {
+    let mut item = Map::new();
+    let id = match output.get("id") {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    if let Some(id) = id {
+        item.insert("upstream_id".into(), json!(id));
+    }
+    if let Some(expires_ms) = int_field(output, "expires_at") {
+        item.insert("draft_expires_at".into(), json!(expires_ms / 1000));
+    }
+    Value::Object(item)
+}
+
 /// `submitted` / `processing` keep polling (Kling also holds a finished task
 /// at `processing`, without outputs, until the platform has settled it).
 fn classify_kling(body: &Value) -> PollOutcome {
@@ -2559,21 +2606,28 @@ fn classify_kling(body: &Value) -> PollOutcome {
                         .collect()
                 })
                 .unwrap_or_default();
-            let urls: Vec<String> = videos
+            let (urls, items): (Vec<String>, Vec<Value>) = videos
                 .iter()
-                .filter_map(|o| o.get("url").and_then(Value::as_str))
-                .filter(|u| !u.is_empty())
-                .map(ToString::to_string)
-                .collect();
+                .filter_map(|o| {
+                    let url = o.get("url").and_then(Value::as_str)?;
+                    (!url.is_empty()).then(|| (url.to_string(), kling_output_item(o)))
+                })
+                .unzip();
             let durations: Vec<f64> = videos
                 .iter()
                 .filter_map(|o| seconds(o.get("duration")))
                 .collect();
-            let output = (!durations.is_empty()).then(|| durations.iter().sum::<f64>());
-            let input = seconds(task.get("usage").and_then(|u| u.get("input_duration")));
+            // `usage.output_duration` is what Kling bills; the file's own
+            // length is the fallback for a task that reports none.
+            let usage = task.get("usage");
+            let output = seconds(usage.and_then(|u| u.get("output_duration")))
+                .filter(|s| *s > 0.0)
+                .or_else(|| (!durations.is_empty()).then(|| durations.iter().sum::<f64>()));
+            let input = seconds(usage.and_then(|u| u.get("input_duration")));
             PollOutcome::Done(TaskOutput {
                 urls,
                 usage: usage_value(input, output, None),
+                items,
             })
         }
         "failed" | "fail" | "cancelled" | "canceled" => {
@@ -2615,6 +2669,7 @@ fn classify_wan(body: &Value) -> PollOutcome {
                     seconds(usage.and_then(|u| u.get("output_video_duration"))),
                     seconds(usage.and_then(|u| u.get("duration"))),
                 ),
+                items: Vec::new(),
             })
         }
         "FAILED" | "CANCELED" | "CANCELLED" | "UNKNOWN" => {
@@ -2757,6 +2812,20 @@ async fn finish_task(
     }
 }
 
+/// The usual success callback plus, for Kling, each video's metadata as
+/// `resultItems` (one per URL, the shape RouterBase stores next to the URL).
+fn original_factory_success_body(task_id: &str, output: &TaskOutput) -> Value {
+    let result_json = json!({ "resultUrls": output.urls }).to_string();
+    let mut body =
+        media_callback_success_body(task_id, &result_json, &output.urls, output.usage.as_ref());
+    let known = |item: &Value| item.as_object().is_some_and(|o| !o.is_empty());
+    if output.items.len() == output.urls.len() && output.items.iter().any(known) {
+        body["resultItems"] = json!(output.items);
+        body["data"]["resultItems"] = json!(output.items);
+    }
+    body
+}
+
 /// Deliver the success callback, retrying on failure (see `CALLBACK_ATTEMPTS`).
 async fn deliver_success(
     http_client: &TensorzeroHttpClient,
@@ -2764,16 +2833,9 @@ async fn deliver_success(
     task_id: &str,
     output: &TaskOutput,
 ) {
+    let body = original_factory_success_body(task_id, output);
     for attempt in 1..=CALLBACK_ATTEMPTS {
-        let delivered = post_media_callback(
-            http_client,
-            callback_url,
-            task_id,
-            &output.urls,
-            output.usage.as_ref(),
-        )
-        .await;
-        match delivered {
+        match send_media_callback(http_client, callback_url, &body).await {
             Ok(()) => return,
             Err(e) if attempt < CALLBACK_ATTEMPTS => {
                 tracing::warn!(
@@ -3557,6 +3619,7 @@ mod kling_wan_tests {
             ("kling_v4_text_to_video", Protocol::Kling),
             ("kling_v4_image_to_video", Protocol::Kling),
             ("kling_v4_omni_video", Protocol::Kling),
+            ("kling_draft_to_video", Protocol::Kling),
             ("wan_3_text_to_video", Protocol::Wan),
             ("wan_3_image_to_video", Protocol::Wan),
             ("wan_3_reference_to_video", Protocol::Wan),
@@ -3894,6 +3957,7 @@ mod kling_wan_tests {
             PollOutcome::Done(TaskOutput {
                 urls: vec!["https://r/v.mp4".to_string()],
                 usage: Some(json!({"input_seconds": 8.0, "output_seconds": 10.041})),
+                items: vec![json!({})],
             }),
             "output seconds come from outputs[].duration, input seconds from usage.input_duration"
         );
@@ -3914,8 +3978,69 @@ mod kling_wan_tests {
             PollOutcome::Done(TaskOutput {
                 urls: vec!["https://r/v.mp4".to_string()],
                 usage: None,
+                items: vec![json!({})],
             }),
             "status and output type are matched case-insensitively"
+        );
+    }
+
+    #[test]
+    fn kling_draft_to_video_sends_only_the_draft() {
+        assert_eq!(
+            body(
+                NovitaRequestShape::KlingDraftToVideo,
+                json!({"upstream_draft_id": "9599", "draft_id": "our-generation", "prompt": "ignored",
+                       "duration": 6, "resolution": "480p"}),
+            ),
+            json!({"draft_id": "9599", "settings": {"resolution": "1080p"}}),
+            "Kling rejects a prompt or a length here, and the caller's own id is not the upstream's"
+        );
+        assert!(
+            build_original_factory_body(
+                &NovitaRequestShape::KlingDraftToVideo,
+                None,
+                &json!({"draft_id": "our-generation"})
+            )
+            .is_err(),
+            "a draft RouterBase did not look up is never forwarded"
+        );
+    }
+
+    #[test]
+    fn kling_draft_keeps_its_id_expiry_and_billed_seconds() {
+        let done = classify_poll(
+            Protocol::Kling,
+            &json!({"code": 0, "data": [{"id": "k1", "status": "succeeded",
+                "outputs": [{"type": "video", "id": "9599", "url": "https://r/v.mp4",
+                             "duration": "6.584", "expires_at": 1796781696000_i64}],
+                "usage": {"output_duration": "6"}}]}),
+        );
+        let PollOutcome::Done(output) = done else {
+            panic!("a succeeded task is done: {done:?}");
+        };
+        assert_eq!(
+            output.usage,
+            Some(json!({"output_seconds": 6.0})),
+            "Kling bills usage.output_duration, not the file's own length"
+        );
+        let sent = original_factory_success_body("k1", &output);
+        let items = json!([{"upstream_id": "9599", "draft_expires_at": 1796781696}]);
+        assert_eq!(sent["resultItems"], items, "one item per URL");
+        assert_eq!(sent["data"]["resultItems"], items, "same under `data`");
+        assert_eq!(sent["resultUrls"], json!(["https://r/v.mp4"]));
+        assert_eq!(sent["resultJson"], r#"{"resultUrls":["https://r/v.mp4"]}"#);
+
+        let bare = original_factory_success_body(
+            "k2",
+            &TaskOutput {
+                urls: vec!["https://r/w.mp4".to_string()],
+                usage: None,
+                items: Vec::new(),
+            },
+        );
+        assert!(
+            bare.get("resultItems").is_none(),
+            "a task without metadata keeps the old callback"
         );
     }
 
@@ -3938,6 +4063,7 @@ mod kling_wan_tests {
             PollOutcome::Done(TaskOutput {
                 urls: vec!["https://r/w.mp4".to_string()],
                 usage: Some(json!({"input_seconds": 4.0, "output_seconds": 5.0, "seconds": 9.0})),
+                items: Vec::new(),
             }),
             "a finished task reports its video and Wan's input, output and total seconds"
         );
